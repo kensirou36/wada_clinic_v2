@@ -1,0 +1,1316 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>歯科クリニック実績分析システム</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+  <style>
+    body { font-family: 'Hiragino Sans', 'Meiryo', sans-serif; }
+    .nav-item { transition: background 0.15s; }
+    .nav-item:hover { background: rgba(255,255,255,0.1); }
+    .nav-item.active { background: rgba(255,255,255,0.2); border-left: 3px solid #60a5fa; }
+    .card { background: white; border-radius: 8px; box-shadow: 0 1px 4px rgba(0,0,0,0.08); }
+    .badge-green  { background: #dcfce7; color: #16a34a; }
+    .badge-red    { background: #fee2e2; color: #dc2626; }
+    .badge-yellow { background: #fef9c3; color: #ca8a04; }
+    .badge-gray   { background: #f3f4f6; color: #6b7280; }
+    @media print {
+      #sidebar, #print-btn { display: none !important; }
+      #main-content { margin: 0 !important; }
+    }
+  </style>
+</head>
+<body class="bg-gray-50">
+
+<div id="app" class="flex h-screen overflow-hidden">
+
+  <!-- ===== サイドバー ===== -->
+  <aside id="sidebar" class="w-56 bg-blue-900 text-white flex flex-col flex-shrink-0">
+    <div class="p-4 border-b border-blue-800">
+      <div class="text-xs text-blue-300 font-medium">歯科クリニック</div>
+      <div class="text-sm font-bold mt-0.5">実績分析システム</div>
+    </div>
+    <nav class="flex-1 py-2 overflow-y-auto" id="nav-list"></nav>
+    <div class="p-3 border-t border-blue-800 text-xs text-blue-400">
+      月次更新対応版
+    </div>
+  </aside>
+
+  <!-- ===== メインコンテンツ ===== -->
+  <main class="flex-1 overflow-y-auto">
+    <div id="main-content" class="p-6"></div>
+  </main>
+
+</div>
+
+<!-- ===== モーダル ===== -->
+<div id="modal-overlay" class="fixed inset-0 bg-black bg-opacity-40 z-50 hidden flex items-center justify-center">
+  <div id="modal-box" class="bg-white rounded-xl shadow-2xl w-full max-w-lg mx-4 p-6"></div>
+</div>
+
+<!-- ===== トースト ===== -->
+<div id="toast" class="fixed bottom-6 right-6 z-50 hidden">
+  <div id="toast-body" class="px-4 py-3 rounded-lg shadow-lg text-white text-sm font-medium"></div>
+</div>
+
+<script>
+// ================================================================
+// 定数・設定
+// ================================================================
+const VIEWS = {
+  DASHBOARD:  'dashboard',
+  INDIVIDUAL: 'individual',
+  GOALS:      'goals',
+  REPORT:     'report',
+  ALERTS:     'alerts',
+  RANKING:    'ranking',
+  SUMMARY:    'summary',
+  PLANS:      'plans',
+};
+
+const NAV_ITEMS = [
+  { view: VIEWS.DASHBOARD,  label: '全体ダッシュボード', icon: '📊' },
+  { view: VIEWS.INDIVIDUAL, label: '個人詳細',           icon: '👤' },
+  { view: VIEWS.GOALS,      label: '目標設定',           icon: '🎯' },
+  { view: VIEWS.REPORT,     label: '1on1レポート',       icon: '📋' },
+  { view: VIEWS.ALERTS,     label: 'アラート',           icon: '⚠️'  },
+  { view: VIEWS.RANKING,    label: 'ランキング',         icon: '🏆' },
+  { view: VIEWS.SUMMARY,    label: '院全体サマリー',     icon: '🏥' },
+  { view: VIEWS.PLANS,      label: '改善プラン追跡',     icon: '📈' },
+];
+
+// ================================================================
+// 状態管理
+// ================================================================
+const state = {
+  view:           VIEWS.DASHBOARD,
+  staffType:      'dr',
+  selectedStaff:  null,
+  staffNames:     { dr: [], dh: [] },
+  staffDataCache: {},   // key: `${type}:${name}`
+  latestCache:    { dr: null, dh: null },
+  avgCache:       { dr: undefined, dh: undefined },  // undefined=未取得 null=取得失敗 array=取得済み
+  goals:          { dr: null, dh: null },
+  plansGrouped:   null,
+  summaryCache:   { dr: null, dh: null },  // 院全体サマリー用集計データ
+  charts:         {},
+};
+
+function cacheKey(type, name) { return type + ':' + name; }
+
+// ================================================================
+// ユーティリティ
+// ================================================================
+const fmt = (n) => (n || 0).toLocaleString('ja-JP');
+const pct = (n) => (n || 0).toFixed(1) + '%';
+
+function diffBadge(curr, prev, key, lowerIsBetter) {
+  if (!prev) return '';
+  const d = (curr[key] || 0) - (prev[key] || 0);
+  if (d === 0) return '<span class="badge-gray px-1.5 py-0.5 rounded text-xs ml-1">→</span>';
+  const good = lowerIsBetter ? d < 0 : d > 0;
+  const cls  = good ? 'badge-green' : 'badge-red';
+  const sign = d > 0 ? '+' : '';
+  return '<span class="' + cls + ' px-1.5 py-0.5 rounded text-xs ml-1">' + sign + fmt(d) + '</span>';
+}
+
+function goalBadge(value, goal, lowerIsBetter) {
+  if (goal === null || goal === undefined) return '';
+  const ok = lowerIsBetter ? value <= goal : value >= goal;
+  return ok
+    ? '<span class="badge-green px-1.5 py-0.5 rounded text-xs ml-1">✓ 達成</span>'
+    : '<span class="badge-red px-1.5 py-0.5 rounded text-xs ml-1">✗ 未達</span>';
+}
+
+function showToast(msg, type) {
+  const el   = document.getElementById('toast');
+  const body = document.getElementById('toast-body');
+  body.textContent = msg;
+  body.className = 'px-4 py-3 rounded-lg shadow-lg text-white text-sm font-medium '
+    + (type === 'error' ? 'bg-red-500' : 'bg-green-500');
+  el.classList.remove('hidden');
+  setTimeout(() => el.classList.add('hidden'), 3000);
+}
+
+function showModal(html) {
+  document.getElementById('modal-box').innerHTML = html;
+  document.getElementById('modal-overlay').classList.remove('hidden');
+}
+
+function closeModal() {
+  document.getElementById('modal-overlay').classList.add('hidden');
+}
+
+function setLoading(msg) {
+  document.getElementById('main-content').innerHTML =
+    '<div class="flex items-center justify-center h-64">'
+    + '<div class="text-center text-gray-500">'
+    + '<div class="text-3xl mb-2">⏳</div>'
+    + '<div>' + (msg || '読み込み中...') + '</div>'
+    + '</div></div>';
+}
+
+function destroyChart(id) {
+  if (state.charts[id]) { state.charts[id].destroy(); delete state.charts[id]; }
+}
+
+function createLineChart(id, labels, datasets, yLabel) {
+  destroyChart(id);
+  const ctx = document.getElementById(id);
+  if (!ctx) return;
+  state.charts[id] = new Chart(ctx, {
+    type: 'line',
+    data: { labels, datasets },
+    options: {
+      responsive: true,
+      plugins: { legend: { position: 'top' } },
+      scales: {
+        y: { title: { display: !!yLabel, text: yLabel || '' } }
+      }
+    }
+  });
+}
+
+function createBarChart(id, labels, datasets, yLabel) {
+  destroyChart(id);
+  const ctx = document.getElementById(id);
+  if (!ctx) return;
+  state.charts[id] = new Chart(ctx, {
+    type: 'bar',
+    data: { labels, datasets },
+    options: {
+      responsive: true,
+      plugins: { legend: { position: 'top' } },
+      scales: {
+        y: { title: { display: !!yLabel, text: yLabel || '' } }
+      }
+    }
+  });
+}
+
+function createDoughnutChart(id, labels, data) {
+  destroyChart(id);
+  const ctx = document.getElementById(id);
+  if (!ctx) return;
+  state.charts[id] = new Chart(ctx, {
+    type: 'doughnut',
+    data: {
+      labels,
+      datasets: [{ data, backgroundColor: [
+        '#3b82f6','#10b981','#f59e0b','#ef4444','#8b5cf6',
+        '#06b6d4','#f97316','#84cc16','#ec4899'
+      ]}]
+    },
+    options: { responsive: true, plugins: { legend: { position: 'right' } } }
+  });
+}
+
+// ================================================================
+// ナビゲーション
+// ================================================================
+function buildNav() {
+  const nav = document.getElementById('nav-list');
+  nav.innerHTML = NAV_ITEMS.map(item =>
+    '<button class="nav-item w-full text-left px-4 py-2.5 text-sm flex items-center gap-2 '
+    + (state.view === item.view ? 'active' : '') + '" '
+    + 'onclick="navigate(\'' + item.view + '\')">'
+    + '<span>' + item.icon + '</span>'
+    + '<span>' + item.label + '</span>'
+    + '</button>'
+  ).join('');
+}
+
+function navigate(view, params) {
+  state.view = view;
+  if (params) Object.assign(state, params);
+  buildNav();
+  renderView();
+}
+
+// ================================================================
+// 職種トグル共通部品
+// ================================================================
+function typeToggleHtml() {
+  return '<div class="flex gap-2 mb-4">'
+    + '<button onclick="setStaffType(\'dr\')" class="px-4 py-1.5 rounded-full text-sm font-medium '
+    + (state.staffType === 'dr' ? 'bg-blue-600 text-white' : 'bg-white text-gray-600 border') + '">'
+    + '👨‍⚕️ Dr（' + state.staffNames.dr.length + '名）</button>'
+    + '<button onclick="setStaffType(\'dh\')" class="px-4 py-1.5 rounded-full text-sm font-medium '
+    + (state.staffType === 'dh' ? 'bg-blue-600 text-white' : 'bg-white text-gray-600 border') + '">'
+    + '🦷 DH（' + state.staffNames.dh.length + '名）</button>'
+    + '</div>';
+}
+
+function setStaffType(type) {
+  state.staffType = type;
+  state.selectedStaff = null;
+  renderView();
+}
+
+// ================================================================
+// ビューのルーティング
+// ================================================================
+function renderView() {
+  const fns = {
+    [VIEWS.DASHBOARD]:  renderDashboard,
+    [VIEWS.INDIVIDUAL]: renderIndividual,
+    [VIEWS.GOALS]:      renderGoals,
+    [VIEWS.REPORT]:     renderReport,
+    [VIEWS.ALERTS]:     renderAlerts,
+    [VIEWS.RANKING]:    renderRanking,
+    [VIEWS.SUMMARY]:    renderSummary,
+    [VIEWS.PLANS]:      renderPlans,
+  };
+  (fns[state.view] || renderDashboard)();
+}
+
+// ================================================================
+// ① 全体ダッシュボード
+// ================================================================
+function renderDashboard() {
+  const mc = document.getElementById('main-content');
+  mc.innerHTML = '<h1 class="text-xl font-bold text-gray-800 mb-4">全体ダッシュボード</h1>'
+    + typeToggleHtml()
+    + '<div id="dashboard-body"><div class="text-gray-400">データ読み込み中...</div></div>';
+
+  const type = state.staffType;
+
+  if (state.latestCache[type]) {
+    renderDashboardTable(state.latestCache[type]);
+    return;
+  }
+
+  google.script.run
+    .withSuccessHandler(function(json) {
+      const data = JSON.parse(json);
+      state.latestCache[type] = data;
+      renderDashboardTable(data);
+    })
+    .withFailureHandler(function(e) {
+      document.getElementById('dashboard-body').innerHTML =
+        '<div class="text-red-500">エラー: ' + e.message + '</div>';
+    })
+    .getLatestMonthAllStaff(type);
+}
+
+function renderDashboardTable(data) {
+  const goals  = state.goals[state.staffType] || {};
+  const type   = state.staffType;
+
+  // KPIサマリー
+  const withData = data.filter(d => d.latest);
+  const totalSales = withData.reduce((s, d) => s + (d.latest.totalSales || 0), 0);
+  const avgSelfPayRate  = withData.length ? (withData.reduce((s, d) => s + (d.latest.selfPayRate || 0), 0) / withData.length).toFixed(1) : '-';
+  const avgDropoutRate  = withData.length ? (withData.reduce((s, d) => s + (d.latest.dropoutRate || 0), 0) / withData.length).toFixed(1) : '-';
+
+  let kpiHtml = '<div class="grid grid-cols-3 gap-4 mb-6">'
+    + kpiCard('院全体売上', fmt(totalSales) + '円', '💰')
+    + kpiCard('平均自費率', avgSelfPayRate + '%', '📊')
+    + kpiCard('平均中断率', avgDropoutRate + '%', '📉')
+    + '</div>';
+
+  // テーブル
+  let tableHead, tableRows;
+  if (type === 'dr') {
+    tableHead = '<tr class="text-left text-xs text-gray-500 border-b">'
+      + '<th class="pb-2 pr-4">名前</th><th class="pb-2 pr-4">総売上</th>'
+      + '<th class="pb-2 pr-4">自費率</th><th class="pb-2 pr-4">中断率</th>'
+      + '<th class="pb-2 pr-4">適正給与</th><th class="pb-2">最終月</th></tr>';
+    tableRows = data.map(function(d) {
+      if (!d.latest) return '<tr><td class="py-2 pr-4 text-gray-400">' + d.name + '</td><td colspan="5" class="text-gray-300 text-sm">データなし</td></tr>';
+      const l = d.latest;
+      const alertSelfPay = goals.selfPayRate && l.selfPayRate < goals.selfPayRate;
+      const alertDropout = goals.dropoutRate && l.dropoutRate > goals.dropoutRate;
+      return '<tr class="border-b hover:bg-gray-50 cursor-pointer" onclick="navigate(\'' + VIEWS.INDIVIDUAL + '\', {selectedStaff:\'' + d.name + '\', staffType:\'' + type + '\'})">'
+        + '<td class="py-2 pr-4 font-medium text-blue-700">' + d.name + '</td>'
+        + '<td class="py-2 pr-4">' + fmt(l.totalSales) + '円</td>'
+        + '<td class="py-2 pr-4 ' + (alertSelfPay ? 'text-red-600 font-medium' : '') + '">' + pct(l.selfPayRate) + '</td>'
+        + '<td class="py-2 pr-4 ' + (alertDropout  ? 'text-red-600 font-medium' : '') + '">' + pct(l.dropoutRate) + '</td>'
+        + '<td class="py-2 pr-4">' + fmt(l.appropriateSalary) + '円</td>'
+        + '<td class="py-2 text-sm text-gray-400">' + l.month + '</td>'
+        + '</tr>';
+    }).join('');
+  } else {
+    tableHead = '<tr class="text-left text-xs text-gray-500 border-b">'
+      + '<th class="pb-2 pr-4">名前</th><th class="pb-2 pr-4">合計売上</th>'
+      + '<th class="pb-2 pr-4">時間単価</th><th class="pb-2 pr-4">中断率</th>'
+      + '<th class="pb-2 pr-4">物販</th><th class="pb-2">最終月</th></tr>';
+    tableRows = data.map(function(d) {
+      if (!d.latest) return '<tr><td class="py-2 pr-4 text-gray-400">' + d.name + '</td><td colspan="5" class="text-gray-300 text-sm">データなし</td></tr>';
+      const l = d.latest;
+      const alertDropout = goals.dropoutRate && l.dropoutRate > goals.dropoutRate;
+      const alertSph     = goals.salesPerHour && l.salesPerHour < goals.salesPerHour;
+      return '<tr class="border-b hover:bg-gray-50 cursor-pointer" onclick="navigate(\'' + VIEWS.INDIVIDUAL + '\', {selectedStaff:\'' + d.name + '\', staffType:\'' + type + '\'})">'
+        + '<td class="py-2 pr-4 font-medium text-blue-700">' + d.name + '</td>'
+        + '<td class="py-2 pr-4">' + fmt(l.totalSales) + '円</td>'
+        + '<td class="py-2 pr-4 ' + (alertSph     ? 'text-red-600 font-medium' : '') + '">' + fmt(l.salesPerHour) + '円</td>'
+        + '<td class="py-2 pr-4 ' + (alertDropout ? 'text-red-600 font-medium' : '') + '">' + pct(l.dropoutRate) + '</td>'
+        + '<td class="py-2 pr-4">' + fmt(l.merchandise) + '円</td>'
+        + '<td class="py-2 text-sm text-gray-400">' + l.month + '</td>'
+        + '</tr>';
+    }).join('');
+  }
+
+  document.getElementById('dashboard-body').innerHTML =
+    kpiHtml
+    + '<div class="card p-4 overflow-x-auto">'
+    + '<table class="w-full text-sm"><thead>' + tableHead + '</thead><tbody>' + tableRows + '</tbody></table>'
+    + '</div>';
+}
+
+function kpiCard(label, value, icon) {
+  return '<div class="card p-4">'
+    + '<div class="text-2xl mb-1">' + icon + '</div>'
+    + '<div class="text-xs text-gray-500">' + label + '</div>'
+    + '<div class="text-lg font-bold text-gray-800 mt-0.5">' + value + '</div>'
+    + '</div>';
+}
+
+// ================================================================
+// ② 個人詳細
+// ================================================================
+function renderIndividual() {
+  const type  = state.staffType;
+  const names = state.staffNames[type];
+  const sel   = state.selectedStaff;
+
+  const selectorHtml = '<select id="staff-select" onchange="onStaffSelect(this.value)" class="border rounded px-3 py-2 text-sm">'
+    + '<option value="">スタッフを選択...</option>'
+    + names.map(n => '<option value="' + n + '" ' + (sel === n ? 'selected' : '') + '>' + n + '</option>').join('')
+    + '</select>';
+
+  const mc = document.getElementById('main-content');
+  mc.innerHTML = '<h1 class="text-xl font-bold text-gray-800 mb-4">個人詳細</h1>'
+    + typeToggleHtml()
+    + '<div class="flex items-center gap-3 mb-6">' + selectorHtml + '</div>'
+    + '<div id="individual-body">'
+    + (sel ? '<div class="text-gray-400">データ読み込み中...</div>' : '<div class="text-gray-400 text-sm">スタッフを選択してください</div>')
+    + '</div>';
+
+  if (sel) loadAndRenderIndividual(sel, type);
+}
+
+function onStaffSelect(name) {
+  state.selectedStaff = name;
+  if (!name) {
+    document.getElementById('individual-body').innerHTML = '<div class="text-gray-400 text-sm">スタッフを選択してください</div>';
+    return;
+  }
+  document.getElementById('individual-body').innerHTML = '<div class="text-gray-400">データ読み込み中...</div>';
+  loadAndRenderIndividual(name, state.staffType);
+}
+
+function loadAndRenderIndividual(name, type) {
+  const key        = cacheKey(type, name);
+  var staffCached  = !!state.staffDataCache[key];
+  var avgCached    = state.avgCache[type] !== undefined;  // undefined = 未取得
+  var pending      = (staffCached ? 0 : 1) + (avgCached ? 0 : 1);
+
+  function tryRender() {
+    pending--;
+    if (pending > 0) return;
+    renderIndividualContent(state.staffDataCache[key], state.avgCache[type] || null);
+  }
+
+  // 両方キャッシュ済みなら即レンダリング
+  if (staffCached && avgCached) {
+    renderIndividualContent(state.staffDataCache[key], state.avgCache[type] || null);
+    return;
+  }
+
+  // スタッフデータの取得
+  if (!staffCached) {
+    google.script.run
+      .withSuccessHandler(function(json) {
+        state.staffDataCache[key] = JSON.parse(json);
+        tryRender();
+      })
+      .withFailureHandler(function(e) {
+        document.getElementById('individual-body').innerHTML = '<div class="text-red-500">エラー: ' + e.message + '</div>';
+      })
+      .getStaffMonthlyData(name, type);
+  }
+
+  // 院内平均データの取得
+  if (!avgCached) {
+    google.script.run
+      .withSuccessHandler(function(json) {
+        state.avgCache[type] = JSON.parse(json);
+        tryRender();
+      })
+      .withFailureHandler(function() {
+        state.avgCache[type] = null;
+        tryRender();
+      })
+      .getClinicAverageMonthly(type);
+  }
+}
+
+function renderIndividualContent(data, avgMonths) {
+  const goals   = state.goals[data.type] || {};
+  const months  = data.months;
+  if (!months.length) {
+    document.getElementById('individual-body').innerHTML = '<div class="text-gray-400">データがありません</div>';
+    return;
+  }
+
+  const latest = months[months.length - 1];
+  const prev   = months.length >= 2 ? months[months.length - 2] : null;
+
+  // 最新月の指標カード
+  let statsHtml;
+  if (data.type === 'dr') {
+    statsHtml = [
+      statCard('総売上',   fmt(latest.totalSales)        + '円', diffBadge(latest, prev, 'totalSales')        + goalBadge(latest.totalSales, goals.totalSales, false)),
+      statCard('自費売上', fmt(latest.selfPaySales)      + '円', diffBadge(latest, prev, 'selfPaySales')),
+      statCard('自費率',   pct(latest.selfPayRate),              diffBadge(latest, prev, 'selfPayRate')        + goalBadge(latest.selfPayRate, goals.selfPayRate, false)),
+      statCard('中断率',   pct(latest.dropoutRate),              diffBadge(latest, prev, 'dropoutRate', true)  + goalBadge(latest.dropoutRate, goals.dropoutRate, true)),
+      statCard('適正給与', fmt(latest.appropriateSalary) + '円', diffBadge(latest, prev, 'appropriateSalary')),
+    ].join('');
+  } else {
+    statsHtml = [
+      statCard('合計売上',       fmt(latest.totalSales)   + '円', diffBadge(latest, prev, 'totalSales')       + goalBadge(latest.totalSales, goals.totalSales, false)),
+      statCard('自費売上',       fmt(latest.selfPaySales) + '円', diffBadge(latest, prev, 'selfPaySales')),
+      statCard('1時間当たり売上',fmt(latest.salesPerHour) + '円', diffBadge(latest, prev, 'salesPerHour')     + goalBadge(latest.salesPerHour, goals.salesPerHour, false)),
+      statCard('中断率',         pct(latest.dropoutRate),         diffBadge(latest, prev, 'dropoutRate', true) + goalBadge(latest.dropoutRate, goals.dropoutRate, true)),
+      statCard('物販',           fmt(latest.merchandise)  + '円', diffBadge(latest, prev, 'merchandise')),
+    ].join('');
+  }
+
+  // 月リスト表示（最大12ヶ月）
+  const display = months.slice(-12);
+  const labels  = display.map(m => m.month);
+
+  let selfPayBreakdownHtml = '';
+  if (data.type === 'dr') {
+    const breakdown = ['補綴','矯正','インプラント','義歯','エンド','MTA','ダイレクト','自費再診','その他'];
+    const bKeys     = ['prosthetics','orthodontics','implant','dentures','endo','mta','direct','selfPayRevisit','other'];
+    const bValues   = bKeys.map(k => latest[k] || 0);
+    selfPayBreakdownHtml = '<div class="card p-4"><h3 class="text-sm font-semibold text-gray-700 mb-3">自費内訳（最新月）</h3>'
+      + '<canvas id="chart-breakdown" height="220"></canvas></div>';
+    setTimeout(function() { createDoughnutChart('chart-breakdown', breakdown, bValues); }, 0);
+  } else {
+    const breakdown = ['ホワイトニング','自費メンテ','自費SRP'];
+    const bValues   = [latest.whitening || 0, latest.selfPayMaintenance || 0, latest.selfPaySrp || 0];
+    selfPayBreakdownHtml = '<div class="card p-4"><h3 class="text-sm font-semibold text-gray-700 mb-3">自費内訳（最新月）</h3>'
+      + '<canvas id="chart-breakdown" height="220"></canvas></div>';
+    setTimeout(function() { createDoughnutChart('chart-breakdown', breakdown, bValues); }, 0);
+  }
+
+  // トレンドチャートのデータ
+  const salesData   = display.map(m => m.totalSales  || 0);
+  const dropoutData = display.map(m => m.dropoutRate || 0);
+  let secondMetricData, secondMetricLabel;
+  if (data.type === 'dr') {
+    secondMetricData  = display.map(m => m.selfPayRate  || 0);
+    secondMetricLabel = '自費率 (%)';
+  } else {
+    secondMetricData  = display.map(m => m.salesPerHour || 0);
+    secondMetricLabel = '1時間当たり売上 (円)';
+  }
+
+  // 院内平均ライン（薄いグレー破線）
+  const avgByMonth = {};
+  if (avgMonths) avgMonths.forEach(function(m) { avgByMonth[m.month] = m; });
+  const AVG_STYLE = { borderColor: 'rgba(156,163,175,0.7)', borderDash: [4,4], tension: 0.3, pointRadius: 2, fill: false, spanGaps: true };
+  const avgSalesDs   = Object.assign({ label: '院内平均', data: display.map(function(m) { return avgByMonth[m.month] ? avgByMonth[m.month].totalSales  : null; }) }, AVG_STYLE);
+  const avgMetric2Ds = Object.assign({ label: '院内平均', data: display.map(function(m) { return avgByMonth[m.month] ? avgByMonth[m.month].metric2     : null; }) }, AVG_STYLE);
+  const avgDropoutDs = Object.assign({ label: '院内平均', data: display.map(function(m) { return avgByMonth[m.month] ? avgByMonth[m.month].dropoutRate  : null; }) }, AVG_STYLE);
+
+  setTimeout(function() {
+    createLineChart('chart-sales', labels,
+      [{ label: '売上 (円)', data: salesData, borderColor: '#3b82f6', backgroundColor: 'rgba(59,130,246,0.1)', fill: true, tension: 0.3 }, avgSalesDs],
+      '円'
+    );
+    createLineChart('chart-metric2', labels,
+      [{ label: secondMetricLabel, data: secondMetricData, borderColor: '#10b981', tension: 0.3 }, avgMetric2Ds],
+      ''
+    );
+    createLineChart('chart-dropout', labels,
+      [{ label: '中断率 (%)', data: dropoutData, borderColor: '#ef4444', tension: 0.3 }, avgDropoutDs],
+      '%'
+    );
+  }, 0);
+
+  // プランの読み込み
+  const planKey = cacheKey(data.type, data.name);
+
+  document.getElementById('individual-body').innerHTML =
+    '<div class="grid grid-cols-5 gap-3 mb-6">' + statsHtml + '</div>'
+    + '<div class="grid grid-cols-2 gap-4 mb-4">'
+    + '<div class="card p-4"><h3 class="text-sm font-semibold text-gray-700 mb-3">売上推移</h3><canvas id="chart-sales" height="200"></canvas></div>'
+    + '<div class="card p-4"><h3 class="text-sm font-semibold text-gray-700 mb-3">' + (data.type === 'dr' ? '自費率推移' : '時間単価推移') + '</h3><canvas id="chart-metric2" height="200"></canvas></div>'
+    + '</div>'
+    + '<div class="grid grid-cols-2 gap-4 mb-4">'
+    + '<div class="card p-4"><h3 class="text-sm font-semibold text-gray-700 mb-3">中断率推移</h3><canvas id="chart-dropout" height="200"></canvas></div>'
+    + selfPayBreakdownHtml
+    + '</div>'
+    + '<div class="card p-4 mb-4">'
+    + '<div class="flex items-center justify-between mb-3">'
+    + '<h3 class="text-sm font-semibold text-gray-700">AIフィードバック</h3>'
+    + '<button onclick="generateFeedback(\'' + data.name + '\',\'' + data.type + '\')" class="bg-purple-600 text-white text-xs px-3 py-1.5 rounded-lg hover:bg-purple-700">✨ 生成する</button>'
+    + '</div>'
+    + '<div id="ai-feedback" class="text-sm text-gray-500">ボタンを押すとAIがコンサルコメントを生成します</div>'
+    + '</div>'
+    + '<div class="card p-4">'
+    + '<div class="flex items-center justify-between mb-3">'
+    + '<h3 class="text-sm font-semibold text-gray-700">改善プラン</h3>'
+    + '<button onclick="openAddPlanModal(\'' + data.name + '\',\'' + data.type + '\')" class="bg-blue-600 text-white text-xs px-3 py-1.5 rounded-lg hover:bg-blue-700">＋ 追加</button>'
+    + '</div>'
+    + '<div id="plans-list">読み込み中...</div>'
+    + '</div>';
+
+  loadPlansForStaff(data.name);
+}
+
+function statCard(label, value, extra) {
+  return '<div class="card p-3">'
+    + '<div class="text-xs text-gray-500">' + label + '</div>'
+    + '<div class="text-base font-bold text-gray-800 mt-0.5">' + value + '</div>'
+    + (extra ? '<div class="mt-1">' + extra + '</div>' : '')
+    + '</div>';
+}
+
+// ================================================================
+// ③ 目標設定
+// ================================================================
+function renderGoals() {
+  const mc = document.getElementById('main-content');
+  mc.innerHTML = '<h1 class="text-xl font-bold text-gray-800 mb-4">目標設定</h1>'
+    + typeToggleHtml()
+    + '<div id="goals-form-area">読み込み中...</div>';
+
+  const type = state.staffType;
+  if (state.goals[type]) {
+    renderGoalsForm(state.goals[type]);
+    return;
+  }
+
+  google.script.run
+    .withSuccessHandler(function(json) {
+      const goals = JSON.parse(json);
+      state.goals[type] = goals;
+      renderGoalsForm(goals);
+    })
+    .withFailureHandler(function(e) {
+      document.getElementById('goals-form-area').innerHTML = '<div class="text-red-500">エラー: ' + e.message + '</div>';
+    })
+    .getGoals(type);
+}
+
+function renderGoalsForm(goals) {
+  const type = state.staffType;
+  let fields;
+  if (type === 'dr') {
+    fields = [
+      { key: 'totalSales',        label: '総売上目標（円）',    placeholder: '例: 3000000' },
+      { key: 'selfPayRate',       label: '自費率目標（%）',     placeholder: '例: 20' },
+      { key: 'dropoutRate',       label: '中断率上限（%）',     placeholder: '例: 10' },
+      { key: 'appropriateSalary', label: '適正給与目標（円）',  placeholder: '例: 600000' },
+    ];
+  } else {
+    fields = [
+      { key: 'totalSales',   label: '合計売上目標（円）',       placeholder: '例: 1000000' },
+      { key: 'salesPerHour', label: '1時間当たり売上目標（円）',placeholder: '例: 6000' },
+      { key: 'dropoutRate',  label: '中断率上限（%）',          placeholder: '例: 10' },
+    ];
+  }
+
+  const formHtml = fields.map(f =>
+    '<div class="mb-4">'
+    + '<label class="block text-sm font-medium text-gray-700 mb-1">' + f.label + '</label>'
+    + '<input type="number" id="goal-' + f.key + '" value="' + (goals[f.key] !== null ? goals[f.key] : '') + '" '
+    + 'placeholder="' + f.placeholder + '" class="border rounded px-3 py-2 text-sm w-64">'
+    + '</div>'
+  ).join('');
+
+  document.getElementById('goals-form-area').innerHTML =
+    '<div class="card p-6 max-w-lg">'
+    + '<p class="text-sm text-gray-500 mb-4">設定した目標値はダッシュボード・個人詳細・アラートに反映されます。</p>'
+    + formHtml
+    + '<button onclick="saveGoalsForm()" class="bg-blue-600 text-white px-6 py-2 rounded-lg text-sm hover:bg-blue-700">保存する</button>'
+    + '</div>';
+}
+
+function saveGoalsForm() {
+  const type = state.staffType;
+  const goals = state.goals[type] || {};
+  Object.keys(goals).forEach(function(key) {
+    const el = document.getElementById('goal-' + key);
+    if (el) {
+      const val = el.value.trim();
+      goals[key] = val !== '' ? parseFloat(val) : null;
+    }
+  });
+  state.goals[type] = goals;
+  // キャッシュクリア（目標変更後は再描画のため）
+  state.latestCache[type] = null;
+
+  google.script.run
+    .withSuccessHandler(function() { showToast('目標を保存しました', 'success'); })
+    .withFailureHandler(function(e) { showToast('保存失敗: ' + e.message, 'error'); })
+    .saveGoals(type, JSON.stringify(goals));
+}
+
+// ================================================================
+// ④ 1on1レポート
+// ================================================================
+function renderReport() {
+  const type  = state.staffType;
+  const names = state.staffNames[type];
+  const sel   = state.selectedStaff;
+
+  const mc = document.getElementById('main-content');
+  mc.innerHTML = '<h1 class="text-xl font-bold text-gray-800 mb-4">1on1レポート</h1>'
+    + typeToggleHtml()
+    + '<div class="flex items-center gap-3 mb-6">'
+    + '<select id="report-select" onchange="onReportSelect(this.value)" class="border rounded px-3 py-2 text-sm">'
+    + '<option value="">スタッフを選択...</option>'
+    + names.map(n => '<option value="' + n + '" ' + (sel === n ? 'selected' : '') + '>' + n + '</option>').join('')
+    + '</select>'
+    + (sel ? '<button id="print-btn" onclick="window.print()" class="bg-gray-600 text-white text-sm px-4 py-2 rounded-lg hover:bg-gray-700">🖨 印刷</button>' : '')
+    + '</div>'
+    + '<div id="report-body">'
+    + (sel ? '<div class="text-gray-400">読み込み中...</div>' : '<div class="text-gray-400 text-sm">スタッフを選択してください</div>')
+    + '</div>';
+
+  if (sel) loadAndRenderReport(sel, type);
+}
+
+function onReportSelect(name) {
+  state.selectedStaff = name;
+  renderReport();
+}
+
+function loadAndRenderReport(name, type) {
+  const key = cacheKey(type, name);
+  if (state.staffDataCache[key]) {
+    renderReportContent(state.staffDataCache[key]);
+    return;
+  }
+  google.script.run
+    .withSuccessHandler(function(json) {
+      state.staffDataCache[key] = JSON.parse(json);
+      renderReportContent(state.staffDataCache[key]);
+    })
+    .withFailureHandler(function(e) {
+      document.getElementById('report-body').innerHTML = '<div class="text-red-500">エラー: ' + e.message + '</div>';
+    })
+    .getStaffMonthlyData(name, type);
+}
+
+function renderReportContent(data) {
+  const months = data.months;
+  if (!months.length) {
+    document.getElementById('report-body').innerHTML = '<div class="text-gray-400">データなし</div>';
+    return;
+  }
+
+  const goals  = state.goals[data.type] || {};
+  const latest = months[months.length - 1];
+  const prev   = months.length >= 2 ? months[months.length - 2] : null;
+
+  let metricsHtml;
+  if (data.type === 'dr') {
+    metricsHtml = reportRow('総売上',   fmt(latest.totalSales) + '円',        goals.totalSales        ? fmt(goals.totalSales) + '円' : '-',        latest.totalSales >= (goals.totalSales || 0))
+      + reportRow('自費率',   pct(latest.selfPayRate),                        goals.selfPayRate        ? pct(goals.selfPayRate)        : '-',        latest.selfPayRate >= (goals.selfPayRate || 0))
+      + reportRow('中断率',   pct(latest.dropoutRate),                        goals.dropoutRate        ? pct(goals.dropoutRate)        : '-',        latest.dropoutRate <= (goals.dropoutRate || Infinity))
+      + reportRow('適正給与', fmt(latest.appropriateSalary) + '円',           goals.appropriateSalary ? fmt(goals.appropriateSalary) + '円' : '-',  latest.appropriateSalary >= (goals.appropriateSalary || 0));
+  } else {
+    metricsHtml = reportRow('合計売上',       fmt(latest.totalSales) + '円',   goals.totalSales   ? fmt(goals.totalSales) + '円'   : '-', latest.totalSales >= (goals.totalSales || 0))
+      + reportRow('1時間単価', fmt(latest.salesPerHour) + '円',               goals.salesPerHour ? fmt(goals.salesPerHour) + '円' : '-', latest.salesPerHour >= (goals.salesPerHour || 0))
+      + reportRow('中断率',   pct(latest.dropoutRate),                        goals.dropoutRate  ? pct(goals.dropoutRate)          : '-', latest.dropoutRate <= (goals.dropoutRate || Infinity));
+  }
+
+  document.getElementById('report-body').innerHTML =
+    '<div class="card p-6 max-w-2xl">'
+    + '<div class="flex justify-between items-start mb-6 border-b pb-4">'
+    + '<div><div class="text-2xl font-bold text-gray-800">' + data.name + '</div>'
+    + '<div class="text-sm text-gray-500">' + (data.type === 'dr' ? '歯科医師' : '歯科衛生士') + ' ／ ' + latest.month + '</div></div>'
+    + '<div class="text-4xl">📋</div>'
+    + '</div>'
+    + '<h3 class="text-sm font-semibold text-gray-700 mb-3">実績 vs 目標</h3>'
+    + '<table class="w-full text-sm mb-6"><thead><tr class="text-xs text-gray-500 border-b"><th class="text-left pb-2">指標</th><th class="pb-2 text-right">実績</th><th class="pb-2 text-right">目標</th><th class="pb-2 text-center">判定</th></tr></thead><tbody>' + metricsHtml + '</tbody></table>'
+    + '<h3 class="text-sm font-semibold text-gray-700 mb-3">AIフィードバック</h3>'
+    + '<div id="report-ai-feedback" class="bg-gray-50 rounded p-3 text-sm text-gray-600 mb-4">'
+    + '<button onclick="generateReportFeedback(\'' + data.name + '\',\'' + data.type + '\')" class="text-purple-600 underline text-xs">✨ AIフィードバックを生成</button>'
+    + '</div>'
+    + '<h3 class="text-sm font-semibold text-gray-700 mb-3">改善プラン</h3>'
+    + '<div id="report-plans">読み込み中...</div>'
+    + '</div>';
+
+  loadPlansForReport(data.name);
+}
+
+function reportRow(label, value, goal, ok) {
+  const badge = goal !== '-'
+    ? (ok ? '<span class="badge-green px-1.5 py-0.5 rounded text-xs">✓</span>'
+          : '<span class="badge-red px-1.5 py-0.5 rounded text-xs">✗</span>')
+    : '<span class="badge-gray px-1.5 py-0.5 rounded text-xs">-</span>';
+  return '<tr class="border-b"><td class="py-2 text-gray-700">' + label + '</td>'
+    + '<td class="py-2 text-right font-medium">' + value + '</td>'
+    + '<td class="py-2 text-right text-gray-500">' + goal + '</td>'
+    + '<td class="py-2 text-center">' + badge + '</td></tr>';
+}
+
+function loadPlansForReport(staffName) {
+  google.script.run
+    .withSuccessHandler(function(json) {
+      const plans = JSON.parse(json);
+      const el = document.getElementById('report-plans');
+      if (!el) return;
+      if (!plans.length) { el.innerHTML = '<div class="text-gray-400 text-sm">プランなし</div>'; return; }
+      el.innerHTML = plans.map(p =>
+        '<div class="border rounded p-2 mb-2 text-sm">'
+        + '<div class="font-medium">' + p.month + '：' + p.action + '</div>'
+        + (p.result ? '<div class="text-gray-500 mt-1">結果: ' + p.result + '</div>' : '')
+        + '<div class="mt-1">' + statusBadge(p.status) + '</div>'
+        + '</div>'
+      ).join('');
+    })
+    .withFailureHandler(function() {
+      const el = document.getElementById('report-plans');
+      if (el) el.innerHTML = '<div class="text-gray-400 text-sm">読み込み失敗</div>';
+    })
+    .getPlansForStaff(staffName);
+}
+
+function generateReportFeedback(staffName, staffType) {
+  const el = document.getElementById('report-ai-feedback');
+  if (!el) return;
+  el.innerHTML = '<div class="text-gray-400 text-xs">生成中...</div>';
+
+  const key = cacheKey(staffType, staffName);
+  const data = state.staffDataCache[key];
+  if (!data) { el.innerHTML = '<div class="text-red-400 text-xs">データが未読み込みです</div>'; return; }
+
+  google.script.run
+    .withSuccessHandler(function(text) {
+      if (!document.getElementById('report-ai-feedback')) return;
+      document.getElementById('report-ai-feedback').innerHTML =
+        '<div class="whitespace-pre-wrap text-sm text-gray-700">' + text + '</div>';
+    })
+    .withFailureHandler(function(e) {
+      if (!document.getElementById('report-ai-feedback')) return;
+      document.getElementById('report-ai-feedback').innerHTML =
+        '<div class="text-red-500 text-xs">エラー: ' + e.message + '</div>';
+    })
+    .generateAiFeedback(staffName, staffType, JSON.stringify(data));
+}
+
+// ================================================================
+// ⑤ アラートリスト
+// ================================================================
+function renderAlerts() {
+  const mc = document.getElementById('main-content');
+  mc.innerHTML = '<h1 class="text-xl font-bold text-gray-800 mb-4">アラートリスト</h1>'
+    + typeToggleHtml()
+    + '<div id="alerts-body">読み込み中...</div>';
+
+  const type  = state.staffType;
+  const goals = state.goals[type];
+
+  if (!goals) {
+    google.script.run
+      .withSuccessHandler(function(json) {
+        state.goals[type] = JSON.parse(json);
+        loadAlertsData();
+      })
+      .withFailureHandler(function(e) {
+        document.getElementById('alerts-body').innerHTML = '<div class="text-red-500">エラー: ' + e.message + '</div>';
+      })
+      .getGoals(type);
+  } else {
+    loadAlertsData();
+  }
+}
+
+function loadAlertsData() {
+  const type = state.staffType;
+  if (state.latestCache[type]) {
+    renderAlertsContent(state.latestCache[type]);
+    return;
+  }
+  google.script.run
+    .withSuccessHandler(function(json) {
+      state.latestCache[type] = JSON.parse(json);
+      renderAlertsContent(state.latestCache[type]);
+    })
+    .withFailureHandler(function(e) {
+      document.getElementById('alerts-body').innerHTML = '<div class="text-red-500">エラー: ' + e.message + '</div>';
+    })
+    .getLatestMonthAllStaff(type);
+}
+
+function renderAlertsContent(data) {
+  const goals = state.goals[state.staffType] || {};
+  const goalsSet = Object.values(goals).some(v => v !== null);
+
+  if (!goalsSet) {
+    document.getElementById('alerts-body').innerHTML =
+      '<div class="card p-6 text-center text-gray-500">'
+      + '<div class="text-3xl mb-2">🎯</div>'
+      + '<div>目標値が未設定です。<button onclick="navigate(\'' + VIEWS.GOALS + '\')" class="text-blue-600 underline">目標設定</button>で設定してください。</div>'
+      + '</div>';
+    return;
+  }
+
+  const alertItems = [];
+  data.forEach(function(d) {
+    if (!d.latest) return;
+    const l = d.latest;
+    const items = [];
+    if (state.staffType === 'dr') {
+      if (goals.totalSales   && l.totalSales        < goals.totalSales)   items.push({ metric: '総売上', value: fmt(l.totalSales) + '円', goal: fmt(goals.totalSales) + '円', type: 'low' });
+      if (goals.selfPayRate  && l.selfPayRate        < goals.selfPayRate)  items.push({ metric: '自費率', value: pct(l.selfPayRate),        goal: pct(goals.selfPayRate),        type: 'low' });
+      if (goals.dropoutRate  && l.dropoutRate        > goals.dropoutRate)  items.push({ metric: '中断率', value: pct(l.dropoutRate),        goal: pct(goals.dropoutRate),        type: 'high' });
+    } else {
+      if (goals.totalSales   && l.totalSales         < goals.totalSales)   items.push({ metric: '合計売上',   value: fmt(l.totalSales) + '円',   goal: fmt(goals.totalSales) + '円',   type: 'low' });
+      if (goals.salesPerHour && l.salesPerHour       < goals.salesPerHour) items.push({ metric: '時間単価',   value: fmt(l.salesPerHour) + '円', goal: fmt(goals.salesPerHour) + '円', type: 'low' });
+      if (goals.dropoutRate  && l.dropoutRate        > goals.dropoutRate)  items.push({ metric: '中断率',     value: pct(l.dropoutRate),         goal: pct(goals.dropoutRate),         type: 'high' });
+    }
+    if (items.length) alertItems.push({ name: d.name, month: l.month, items });
+  });
+
+  if (!alertItems.length) {
+    document.getElementById('alerts-body').innerHTML =
+      '<div class="card p-6 text-center text-green-600">'
+      + '<div class="text-3xl mb-2">✅</div>'
+      + '<div class="font-medium">全員が目標を達成しています！</div>'
+      + '</div>';
+    return;
+  }
+
+  document.getElementById('alerts-body').innerHTML =
+    '<div class="text-sm text-gray-500 mb-3">目標未達または要注意：' + alertItems.length + '名</div>'
+    + alertItems.map(function(a) {
+      return '<div class="card p-4 mb-3 border-l-4 border-red-400">'
+        + '<div class="flex justify-between items-center mb-2">'
+        + '<span class="font-medium text-gray-800 cursor-pointer text-blue-700 hover:underline" onclick="navigate(\'' + VIEWS.INDIVIDUAL + '\',{selectedStaff:\'' + a.name + '\',staffType:\'' + state.staffType + '\'})">' + a.name + '</span>'
+        + '<span class="text-xs text-gray-400">' + a.month + '</span>'
+        + '</div>'
+        + a.items.map(function(item) {
+          return '<div class="flex items-center gap-2 text-sm mb-1">'
+            + '<span class="badge-red px-1.5 py-0.5 rounded text-xs">'
+            + (item.type === 'high' ? '↑高い' : '↓低い')
+            + '</span>'
+            + '<span class="text-gray-700">' + item.metric + '：</span>'
+            + '<span class="font-medium">' + item.value + '</span>'
+            + '<span class="text-gray-400">（目標：' + item.goal + '）</span>'
+            + '</div>';
+        }).join('')
+        + '</div>';
+    }).join('');
+}
+
+// ================================================================
+// ⑥ ランキング
+// ================================================================
+function renderRanking() {
+  const type = state.staffType;
+  const mc = document.getElementById('main-content');
+  mc.innerHTML = '<h1 class="text-xl font-bold text-gray-800 mb-4">ランキング</h1>'
+    + typeToggleHtml()
+    + '<div class="flex items-center gap-3 mb-4">'
+    + '<label class="text-sm text-gray-600">指標：</label>'
+    + '<select id="ranking-metric" onchange="renderRankingTable()" class="border rounded px-3 py-2 text-sm">'
+    + rankingMetricOptions(type)
+    + '</select>'
+    + '</div>'
+    + '<div id="ranking-body">読み込み中...</div>';
+
+  if (state.latestCache[type]) {
+    renderRankingTable();
+  } else {
+    google.script.run
+      .withSuccessHandler(function(json) {
+        state.latestCache[type] = JSON.parse(json);
+        renderRankingTable();
+      })
+      .withFailureHandler(function(e) {
+        document.getElementById('ranking-body').innerHTML = '<div class="text-red-500">エラー: ' + e.message + '</div>';
+      })
+      .getLatestMonthAllStaff(type);
+  }
+}
+
+function rankingMetricOptions(type) {
+  const options = type === 'dr'
+    ? [['totalSales','総売上'],['selfPaySales','自費売上'],['selfPayRate','自費率'],['dropoutRate','中断率'],['appropriateSalary','適正給与']]
+    : [['totalSales','合計売上'],['salesPerHour','1時間当たり売上'],['dropoutRate','中断率'],['merchandise','物販'],['selfPaySales','自費売上']];
+  return options.map(o => '<option value="' + o[0] + '">' + o[1] + '</option>').join('');
+}
+
+function renderRankingTable() {
+  const type   = state.staffType;
+  const sel    = document.getElementById('ranking-metric');
+  const metric = sel ? sel.value : (type === 'dr' ? 'totalSales' : 'totalSales');
+  const lowerIsBetter = (metric === 'dropoutRate');
+  const data   = (state.latestCache[type] || []).filter(d => d.latest);
+
+  const sorted = data.slice().sort(function(a, b) {
+    const av = a.latest[metric] || 0;
+    const bv = b.latest[metric] || 0;
+    return lowerIsBetter ? av - bv : bv - av;
+  });
+
+  const MEDALS = ['🥇','🥈','🥉'];
+  const rows = sorted.map(function(d, i) {
+    const val = d.latest[metric] || 0;
+    const display = (metric.includes('Rate') || metric === 'selfPayRate' || metric === 'dropoutRate')
+      ? pct(val) : fmt(val) + '円';
+    const rank = i < 3 ? MEDALS[i] : (i + 1) + '位';
+    return '<tr class="border-b hover:bg-gray-50 cursor-pointer" onclick="navigate(\'' + VIEWS.INDIVIDUAL + '\',{selectedStaff:\'' + d.name + '\',staffType:\'' + type + '\'})">'
+      + '<td class="py-2 pr-4 text-center w-12">' + rank + '</td>'
+      + '<td class="py-2 pr-4 font-medium text-blue-700">' + d.name + '</td>'
+      + '<td class="py-2 font-medium">' + display + '</td>'
+      + '</tr>';
+  }).join('');
+
+  document.getElementById('ranking-body').innerHTML =
+    '<div class="card p-4">'
+    + '<table class="w-full text-sm">'
+    + '<thead><tr class="text-xs text-gray-500 border-b"><th class="pb-2 pr-4 text-center">順位</th><th class="pb-2 pr-4 text-left">名前</th><th class="pb-2 text-left">値</th></tr></thead>'
+    + '<tbody>' + rows + '</tbody>'
+    + '</table></div>';
+}
+
+// ================================================================
+// ⑦ 院全体サマリー
+// ================================================================
+function renderSummary() {
+  const mc = document.getElementById('main-content');
+  mc.innerHTML = '<h1 class="text-xl font-bold text-gray-800 mb-4">院全体サマリー</h1>'
+    + typeToggleHtml()
+    + '<div id="summary-body">読み込み中...</div>';
+
+  const type = state.staffType;
+  loadAllStaffDataForSummary(type);
+}
+
+function loadAllStaffDataForSummary(type) {
+  // クライアントキャッシュが有れば即レンダリング
+  if (state.summaryCache[type]) {
+    renderSummaryContent(state.summaryCache[type], type);
+    return;
+  }
+
+  // GAS側で集計済みデータを1リクエストで取得（旧: スタッフ人数分のリクエスト）
+  google.script.run
+    .withSuccessHandler(function(json) {
+      state.summaryCache[type] = JSON.parse(json);
+      renderSummaryContent(state.summaryCache[type], type);
+    })
+    .withFailureHandler(function(e) {
+      document.getElementById('summary-body').innerHTML = '<div class="text-red-500">エラー: ' + e.message + '</div>';
+    })
+    .getSummaryData(type);
+}
+
+function renderSummaryContent(summaryData, type) {
+  const display       = summaryData.slice(-12);
+  const labels        = display.map(function(m) { return m.month; });
+  const totalSalesArr = display.map(function(m) { return m.totalSalesSum; });
+  const avgSecondArr  = display.map(function(m) { return m.avgSecondMetric; });
+  const avgDropoutArr = display.map(function(m) { return m.avgDropoutRate; });
+
+  setTimeout(function() {
+    createBarChart('chart-total-sales', labels,
+      [{ label: '院全体合計売上（円）', data: totalSalesArr, backgroundColor: 'rgba(59,130,246,0.6)' }],
+      '円'
+    );
+    createLineChart('chart-avg-second', labels,
+      [{ label: type === 'dr' ? '平均自費率(%)' : '平均時間単価(円)', data: avgSecondArr, borderColor: '#10b981', tension: 0.3 }]
+    );
+    createLineChart('chart-avg-dropout', labels,
+      [{ label: '平均中断率(%)', data: avgDropoutArr, borderColor: '#ef4444', tension: 0.3 }]
+    );
+  }, 0);
+
+  document.getElementById('summary-body').innerHTML =
+    '<div class="grid grid-cols-1 gap-4">'
+    + '<div class="card p-4"><h3 class="text-sm font-semibold text-gray-700 mb-3">院全体 合計売上（月次）</h3><canvas id="chart-total-sales" height="180"></canvas></div>'
+    + '<div class="grid grid-cols-2 gap-4">'
+    + '<div class="card p-4"><h3 class="text-sm font-semibold text-gray-700 mb-3">' + (type === 'dr' ? '平均自費率（月次）' : '平均時間単価（月次）') + '</h3><canvas id="chart-avg-second" height="200"></canvas></div>'
+    + '<div class="card p-4"><h3 class="text-sm font-semibold text-gray-700 mb-3">平均中断率（月次）</h3><canvas id="chart-avg-dropout" height="200"></canvas></div>'
+    + '</div></div>';
+}
+
+// ================================================================
+// ⑧ 改善プラン追跡
+// ================================================================
+function renderPlans() {
+  const mc = document.getElementById('main-content');
+  mc.innerHTML = '<h1 class="text-xl font-bold text-gray-800 mb-4">改善プラン追跡</h1>'
+    + typeToggleHtml()
+    + '<div id="plans-body">読み込み中...</div>';
+
+  google.script.run
+    .withSuccessHandler(function(json) {
+      state.plansGrouped = JSON.parse(json);
+      renderPlansContent();
+    })
+    .withFailureHandler(function(e) {
+      document.getElementById('plans-body').innerHTML = '<div class="text-red-500">エラー: ' + e.message + '</div>';
+    })
+    .getAllPlansGrouped();
+}
+
+function renderPlansContent() {
+  const names    = state.staffNames[state.staffType];
+  const grouped  = state.plansGrouped || {};
+  const filtered = names.filter(n => grouped[n] && grouped[n].length > 0);
+
+  if (!filtered.length) {
+    document.getElementById('plans-body').innerHTML =
+      '<div class="card p-6 text-center text-gray-400">'
+      + '<div class="text-3xl mb-2">📋</div>'
+      + '<div>まだプランがありません。個人詳細ページから追加できます。</div>'
+      + '</div>';
+    return;
+  }
+
+  document.getElementById('plans-body').innerHTML = filtered.map(function(name) {
+    const plans = grouped[name] || [];
+    return '<div class="card p-4 mb-4">'
+      + '<div class="flex justify-between items-center mb-3">'
+      + '<span class="font-medium text-gray-800 cursor-pointer text-blue-700 hover:underline" onclick="navigate(\'' + VIEWS.INDIVIDUAL + '\',{selectedStaff:\'' + name + '\',staffType:\'' + state.staffType + '\'})">' + name + '</span>'
+      + '<span class="text-xs text-gray-400">' + plans.length + '件</span>'
+      + '</div>'
+      + plans.map(function(p) {
+        return '<div class="flex items-start gap-3 border-t pt-2 mt-2 text-sm">'
+          + statusBadge(p.status)
+          + '<div class="flex-1">'
+          + '<div class="text-gray-700"><span class="text-gray-400 mr-1">' + (p.month || '') + '</span>' + p.action + '</div>'
+          + (p.result ? '<div class="text-gray-500 mt-0.5">📝 ' + p.result + '</div>' : '')
+          + '</div>'
+          + '<button onclick="openEditPlanModal(\'' + p.id + '\')" class="text-gray-400 hover:text-blue-500 text-xs">編集</button>'
+          + '</div>';
+      }).join('')
+      + '</div>';
+  }).join('');
+}
+
+// ================================================================
+// プラン関連ユーティリティ
+// ================================================================
+function statusBadge(status) {
+  const map = {
+    todo:  '<span class="badge-gray px-1.5 py-0.5 rounded text-xs whitespace-nowrap">未着手</span>',
+    doing: '<span class="badge-yellow px-1.5 py-0.5 rounded text-xs whitespace-nowrap">進行中</span>',
+    done:  '<span class="badge-green px-1.5 py-0.5 rounded text-xs whitespace-nowrap">完了</span>',
+  };
+  return map[status] || map.todo;
+}
+
+function loadPlansForStaff(staffName) {
+  google.script.run
+    .withSuccessHandler(function(json) {
+      const plans = JSON.parse(json);
+      const el = document.getElementById('plans-list');
+      if (!el) return;
+      if (!plans.length) {
+        el.innerHTML = '<div class="text-gray-400 text-sm">プランなし。「＋ 追加」で作成できます。</div>';
+        return;
+      }
+      el.innerHTML = plans.map(function(p) {
+        return '<div class="flex items-start gap-3 border rounded p-3 mb-2 text-sm">'
+          + statusBadge(p.status)
+          + '<div class="flex-1">'
+          + '<div class="font-medium">' + (p.month || '') + '：' + p.action + '</div>'
+          + (p.result ? '<div class="text-gray-500 mt-1">📝 ' + p.result + '</div>' : '')
+          + '</div>'
+          + '<button onclick="openEditPlanModal(\'' + p.id + '\')" class="text-gray-400 hover:text-blue-500 text-xs ml-2">編集</button>'
+          + '<button onclick="confirmDeletePlan(\'' + p.id + '\',\'' + staffName + '\')" class="text-gray-400 hover:text-red-500 text-xs ml-1">削除</button>'
+          + '</div>';
+      }).join('');
+    })
+    .withFailureHandler(function() {
+      const el = document.getElementById('plans-list');
+      if (el) el.innerHTML = '<div class="text-gray-400 text-sm">読み込み失敗</div>';
+    })
+    .getPlansForStaff(staffName);
+}
+
+function openAddPlanModal(staffName, staffType) {
+  showModal(planFormHtml(null, staffName, staffType));
+}
+
+function openEditPlanModal(planId) {
+  // プランデータを全groupedから探す
+  let found = null;
+  if (state.plansGrouped) {
+    Object.values(state.plansGrouped).forEach(function(plans) {
+      plans.forEach(function(p) { if (p.id === planId) found = p; });
+    });
+  }
+  if (found) {
+    showModal(planFormHtml(found, found.staffName, found.staffType));
+    return;
+  }
+  // groupedにない場合はフォームを開く（IDだけ渡す）
+  showModal(planFormHtml({ id: planId }, '', ''));
+}
+
+function planFormHtml(plan, staffName, staffType) {
+  const isEdit = !!(plan && plan.id);
+
+  if (!isEdit) {
+    // 新規追加：対象月 + アクション内容のみ
+    return '<h3 class="text-base font-bold text-gray-800 mb-4">改善プランを追加</h3>'
+      + '<div class="mb-3"><label class="text-sm text-gray-600 block mb-1">対象月</label>'
+      + '<input type="text" id="plan-month" value="" placeholder="例: 2026年4月" class="border rounded px-3 py-2 text-sm w-full"></div>'
+      + '<div class="mb-4"><label class="text-sm text-gray-600 block mb-1">アクション内容 <span class="text-red-500">*</span></label>'
+      + '<textarea id="plan-action" rows="3" class="border rounded px-3 py-2 text-sm w-full" placeholder="例: 初診患者への自費説明時間を5分確保する"></textarea></div>'
+      + '<input type="hidden" id="plan-status" value="todo">'
+      + '<input type="hidden" id="plan-result" value="">'
+      + '<div class="flex gap-2 justify-end">'
+      + '<button onclick="closeModal()" class="px-4 py-2 rounded-lg border text-sm text-gray-600 hover:bg-gray-50">キャンセル</button>'
+      + '<button onclick="submitPlanForm(\'\',\'' + staffName + '\',\'' + staffType + '\')" class="px-4 py-2 rounded-lg bg-blue-600 text-white text-sm hover:bg-blue-700">追加</button>'
+      + '</div>';
+  }
+
+  // 編集：ステータス変更 + 振り返りのみ（アクション内容は参照用に表示）
+  const safeAction = (plan.action || '').replace(/"/g, '&quot;');
+  return '<h3 class="text-base font-bold text-gray-800 mb-4">改善プランを更新</h3>'
+    + '<div class="mb-4 p-3 bg-gray-50 rounded text-sm text-gray-700">'
+    + (plan.month ? '<div class="text-xs text-gray-400 mb-1">' + plan.month + '</div>' : '')
+    + (plan.action || '')
+    + '</div>'
+    + '<input type="hidden" id="plan-month" value="' + (plan.month || '') + '">'
+    + '<input type="hidden" id="plan-action" value="' + safeAction + '">'
+    + '<div class="mb-3"><label class="text-sm text-gray-600 block mb-1">ステータス</label>'
+    + '<select id="plan-status" class="border rounded px-3 py-2 text-sm w-full">'
+    + ['todo','doing','done'].map(s => '<option value="' + s + '" ' + (plan.status === s ? 'selected' : '') + '>' + {todo:'未着手',doing:'進行中',done:'完了'}[s] + '</option>').join('')
+    + '</select></div>'
+    + '<div class="mb-4"><label class="text-sm text-gray-600 block mb-1">振り返り</label>'
+    + '<textarea id="plan-result" rows="3" class="border rounded px-3 py-2 text-sm w-full" placeholder="結果・振り返りを記入...">' + (plan.result || '') + '</textarea></div>'
+    + '<div class="flex gap-2 justify-end">'
+    + '<button onclick="closeModal()" class="px-4 py-2 rounded-lg border text-sm text-gray-600 hover:bg-gray-50">キャンセル</button>'
+    + '<button onclick="submitPlanForm(\'' + plan.id + '\',\'' + (plan.staffName || staffName) + '\',\'' + (plan.staffType || staffType) + '\')" class="px-4 py-2 rounded-lg bg-blue-600 text-white text-sm hover:bg-blue-700">更新</button>'
+    + '</div>';
+}
+
+function submitPlanForm(planId, staffName, staffType) {
+  const action = document.getElementById('plan-action').value.trim();
+  if (!action) { showToast('アクション内容を入力してください', 'error'); return; }
+
+  const plan = {
+    id:        planId || undefined,
+    staffName: staffName,
+    staffType: staffType,
+    month:     document.getElementById('plan-month').value.trim(),
+    action:    action,
+    status:    document.getElementById('plan-status').value,
+    result:    document.getElementById('plan-result').value.trim(),
+  };
+
+  closeModal();
+
+  google.script.run
+    .withSuccessHandler(function() {
+      showToast('プランを保存しました', 'success');
+      // プランリストを再読み込み
+      state.plansGrouped = null;
+      if (staffName && document.getElementById('plans-list')) {
+        loadPlansForStaff(staffName);
+      }
+    })
+    .withFailureHandler(function(e) { showToast('保存失敗: ' + e.message, 'error'); })
+    .savePlan(JSON.stringify(plan));
+}
+
+function confirmDeletePlan(planId, staffName) {
+  showModal(
+    '<h3 class="text-base font-bold text-gray-800 mb-2">プランを削除しますか？</h3>'
+    + '<p class="text-sm text-gray-500 mb-6">この操作は取り消せません。</p>'
+    + '<div class="flex gap-2 justify-end">'
+    + '<button onclick="closeModal()" class="px-4 py-2 rounded-lg border text-sm">キャンセル</button>'
+    + '<button onclick="doDeletePlan(\'' + planId + '\',\'' + staffName + '\')" class="px-4 py-2 rounded-lg bg-red-600 text-white text-sm">削除する</button>'
+    + '</div>'
+  );
+}
+
+function doDeletePlan(planId, staffName) {
+  closeModal();
+  google.script.run
+    .withSuccessHandler(function() {
+      showToast('削除しました', 'success');
+      state.plansGrouped = null;
+      if (staffName && document.getElementById('plans-list')) {
+        loadPlansForStaff(staffName);
+      }
+    })
+    .withFailureHandler(function(e) { showToast('削除失敗: ' + e.message, 'error'); })
+    .deletePlan(planId);
+}
+
+// ================================================================
+// AIフィードバック（個人詳細ページ用）
+// ================================================================
+function generateFeedback(staffName, staffType) {
+  const el = document.getElementById('ai-feedback');
+  if (!el) return;
+  el.innerHTML = '<div class="text-gray-400 text-xs flex items-center gap-2"><span>⏳</span><span>AIが分析中です（10〜30秒かかります）...</span></div>';
+
+  const key  = cacheKey(staffType, staffName);
+  const data = state.staffDataCache[key];
+  if (!data) {
+    el.innerHTML = '<div class="text-red-400 text-xs">データが未読み込みです</div>';
+    return;
+  }
+
+  google.script.run
+    .withSuccessHandler(function(text) {
+      const cur = document.getElementById('ai-feedback');
+      if (!cur) return;
+      cur.innerHTML = '<div class="whitespace-pre-wrap text-sm text-gray-700 leading-relaxed">' + text + '</div>';
+    })
+    .withFailureHandler(function(e) {
+      const cur = document.getElementById('ai-feedback');
+      if (!cur) return;
+      cur.innerHTML = '<div class="text-red-500 text-sm">エラー: ' + e.message + '</div>';
+    })
+    .generateAiFeedback(staffName, staffType, JSON.stringify(data));
+}
+
+// ================================================================
+// 初期化
+// ================================================================
+function init() {
+  setLoading('スタッフ情報を読み込み中...');
+
+  // スタッフ名・目標値・ダッシュボードデータを1リクエストで一括取得
+  google.script.run
+    .withSuccessHandler(function(json) {
+      const d = JSON.parse(json);
+      state.staffNames.dr  = d.drNames;
+      state.staffNames.dh  = d.dhNames;
+      state.goals.dr       = d.drGoals;
+      state.goals.dh       = d.dhGoals;
+      state.latestCache.dr = d.latestDr;
+      state.latestCache.dh = d.latestDh;
+      afterInit();
+    })
+    .withFailureHandler(function(e) {
+      showToast('初期化失敗: ' + e.message, 'error');
+    })
+    .getInitialData();
+}
+
+function afterInit() {
+  buildNav();
+  renderView();
+}
+
+// モーダル外クリックで閉じる
+document.getElementById('modal-overlay').addEventListener('click', function(e) {
+  if (e.target === this) closeModal();
+});
+
+init();
+</script>
+</body>
+</html>
