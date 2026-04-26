@@ -51,8 +51,49 @@
 </div>
 
 <!-- ===== トースト ===== -->
-<div id="toast" class="fixed bottom-6 right-6 z-50 hidden">
+<div id="toast" class="fixed bottom-24 right-6 z-50 hidden">
   <div id="toast-body" class="px-4 py-3 rounded-lg shadow-lg text-white text-sm font-medium"></div>
+</div>
+
+<!-- ===== チャット FAB ===== -->
+<button id="chat-fab" onclick="toggleChatPanel()" title="データチャット"
+  class="fixed bottom-6 right-6 z-40 w-14 h-14 bg-blue-600 hover:bg-blue-700 active:scale-95 text-white rounded-full shadow-xl flex items-center justify-center text-2xl select-none"
+  style="transition:transform 0.15s,background 0.15s;">
+  💬
+</button>
+
+<!-- ===== チャットパネル（右スライドイン） ===== -->
+<div id="chat-panel" class="fixed top-0 right-0 h-full z-50 flex flex-col bg-white shadow-2xl"
+  style="width:390px;max-width:100vw;transform:translateX(100%);transition:transform 0.3s ease;">
+  <!-- ヘッダー -->
+  <div class="flex items-center justify-between px-4 py-3 bg-blue-600 text-white flex-shrink-0">
+    <div class="flex items-center gap-2">
+      <span>💬</span>
+      <span class="font-bold text-sm">データチャット</span>
+    </div>
+    <div class="flex items-center gap-2">
+      <button onclick="clearChatHistory()" class="text-xs text-blue-200 hover:text-white border border-blue-400 rounded px-2 py-0.5">クリア</button>
+      <button onclick="toggleChatPanel()" class="text-blue-200 hover:text-white text-xl font-bold leading-none ml-1" title="閉じる">✕</button>
+    </div>
+  </div>
+  <!-- 説明文 -->
+  <p class="text-xs text-gray-500 px-4 py-2 border-b bg-gray-50 flex-shrink-0">スプレッドシートのデータについて自由に質問できます。</p>
+  <!-- メッセージ一覧 -->
+  <div id="chat-messages" class="flex-1 overflow-y-auto p-4 bg-gray-50"></div>
+  <!-- サジェスト -->
+  <div id="chat-suggestions" class="px-3 py-2 flex flex-wrap gap-1.5 bg-white border-t min-h-0"></div>
+  <!-- 入力欄 -->
+  <div class="p-3 bg-white border-t flex-shrink-0">
+    <div class="flex gap-2">
+      <input type="text" id="chat-input"
+        class="flex-1 border rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-300"
+        placeholder="例: 先月の自費率トップのDrは？"
+        onkeydown="if(event.key==='Enter' && !event.isComposing) sendChatMessage()">
+      <button id="chat-send-btn" onclick="sendChatMessage()"
+        class="bg-blue-600 text-white px-4 py-2 rounded-lg text-sm font-medium hover:bg-blue-700 disabled:opacity-40 whitespace-nowrap">
+        送信</button>
+    </div>
+  </div>
 </div>
 
 <script>
@@ -68,6 +109,7 @@ const VIEWS = {
   RANKING:    'ranking',
   SUMMARY:    'summary',
   PLANS:      'plans',
+  CHAT:       'chat',
 };
 
 const NAV_ITEMS = [
@@ -96,6 +138,11 @@ const state = {
   plansGrouped:   null,
   summaryCache:   { dr: null, dh: null },  // 院全体サマリー用集計データ
   charts:         {},
+  chatHistory:    [],  // [{role:'user'|'model', text:'...'}]
+  chatPanelOpen:  false,
+  allDataCache:   { dr: null, dh: null },  // 全スタッフ全月データ [{name, months:[...]}]
+  selectedMonth:  { dr: null, dh: null },  // null=最新月
+  summaryViewType: null,                   // 'dr' | 'dh' | 'all'（nullはstaffTypeに従う）
 };
 
 function cacheKey(type, name) { return type + ':' + name; }
@@ -270,29 +317,103 @@ function renderView() {
 // ① 全体ダッシュボード
 // ================================================================
 function renderDashboard() {
-  const mc = document.getElementById('main-content');
-  mc.innerHTML = '<h1 class="text-xl font-bold text-gray-800 mb-4">全体ダッシュボード</h1>'
-    + typeToggleHtml()
-    + '<div id="dashboard-body"><div class="text-gray-400">データ読み込み中...</div></div>';
-
+  const mc   = document.getElementById('main-content');
   const type = state.staffType;
 
+  mc.innerHTML = '<h1 class="text-xl font-bold text-gray-800 mb-4">全体ダッシュボード</h1>'
+    + typeToggleHtml()
+    + '<div id="month-selector-area" class="mb-4"></div>'
+    + '<div id="dashboard-body"><div class="text-gray-400">データ読み込み中...</div></div>';
+
   if (state.latestCache[type]) {
-    renderDashboardTable(state.latestCache[type]);
+    renderDashboardTable(getCurrentDashboardData_(type));
+    buildMonthSelectorArea_(type);
     return;
   }
 
   google.script.run
     .withSuccessHandler(function(json) {
-      const data = JSON.parse(json);
-      state.latestCache[type] = data;
-      renderDashboardTable(data);
+      state.latestCache[type] = JSON.parse(json);
+      renderDashboardTable(getCurrentDashboardData_(type));
+      buildMonthSelectorArea_(type);
     })
     .withFailureHandler(function(e) {
       document.getElementById('dashboard-body').innerHTML =
         '<div class="text-red-500">エラー: ' + e.message + '</div>';
     })
     .getLatestMonthAllStaff(type);
+}
+
+function getCurrentDashboardData_(type) {
+  const month = state.selectedMonth[type];
+  if (!month) return state.latestCache[type] || [];
+  const all = state.allDataCache[type];
+  if (!all) return state.latestCache[type] || [];
+  return all.map(function(staff) {
+    const m = (staff.months || []).find(function(mo) { return mo.month === month; });
+    return { name: staff.name, latest: m || null };
+  });
+}
+
+function buildMonthSelectorArea_(type) {
+  const el = document.getElementById('month-selector-area');
+  if (!el) return;
+
+  if (!state.allDataCache[type]) {
+    el.innerHTML = '<div class="flex items-center gap-2">'
+      + '<label class="text-sm text-gray-600 font-medium">表示月：</label>'
+      + '<span class="text-sm text-gray-400" id="month-selector-loading">月一覧を読み込み中...</span>'
+      + '</div>';
+    google.script.run
+      .withSuccessHandler(function(json) {
+        state.allDataCache[type] = JSON.parse(json);
+        buildMonthSelectorArea_(type);
+      })
+      .withFailureHandler(function() {
+        const ld = document.getElementById('month-selector-loading');
+        if (ld) ld.textContent = '月選択を読み込めませんでした';
+      })
+      .getAllStaffAllMonths(type);
+    return;
+  }
+
+  const months   = extractMonths_(state.allDataCache[type]);
+  const selected = state.selectedMonth[type] || '';
+
+  el.innerHTML = '<div class="flex items-center gap-3">'
+    + '<label class="text-sm text-gray-600 font-medium">表示月：</label>'
+    + '<select onchange="onDashboardMonthChange(this.value)"'
+    +   ' class="border rounded-lg px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-blue-300">'
+    + '<option value="">最新月（各自の最終データ）</option>'
+    + months.map(function(m) {
+        return '<option value="' + m + '"' + (selected === m ? ' selected' : '') + '>' + m + '</option>';
+      }).join('')
+    + '</select>'
+    + (selected ? '<span class="text-xs bg-blue-100 text-blue-700 px-2 py-0.5 rounded-full font-medium">'
+        + selected + '</span>' : '')
+    + '</div>';
+}
+
+function extractMonths_(allData) {
+  var set = {};
+  allData.forEach(function(s) {
+    (s.months || []).forEach(function(m) { if (m.month) set[m.month] = true; });
+  });
+  return Object.keys(set).sort(function(a, b) {
+    return parseMonthNum_(b) - parseMonthNum_(a);
+  });
+}
+
+function parseMonthNum_(m) {
+  var match = m.match(/(\d+)年(\d+)月/);
+  return match ? parseInt(match[1]) * 100 + parseInt(match[2]) : 0;
+}
+
+function onDashboardMonthChange(month) {
+  const type = state.staffType;
+  state.selectedMonth[type] = month || null;
+  renderDashboardTable(getCurrentDashboardData_(type));
+  buildMonthSelectorArea_(type);
 }
 
 function renderDashboardTable(data) {
@@ -981,23 +1102,42 @@ function renderRankingTable() {
 // ⑦ 院全体サマリー
 // ================================================================
 function renderSummary() {
-  const mc = document.getElementById('main-content');
+  const mc  = document.getElementById('main-content');
+  const svt = state.summaryViewType || state.staffType;
+
+  const toggleHtml = '<div class="flex gap-2 mb-4">'
+    + '<button onclick="setSummaryViewType(\'dr\')" class="px-4 py-1.5 rounded-full text-sm font-medium '
+    + (svt === 'dr'  ? 'bg-blue-600 text-white' : 'bg-white text-gray-600 border') + '">'
+    + '👨‍⚕️ Dr（' + state.staffNames.dr.length + '名）</button>'
+    + '<button onclick="setSummaryViewType(\'dh\')" class="px-4 py-1.5 rounded-full text-sm font-medium '
+    + (svt === 'dh'  ? 'bg-blue-600 text-white' : 'bg-white text-gray-600 border') + '">'
+    + '🦷 DH（' + state.staffNames.dh.length + '名）</button>'
+    + '<button onclick="setSummaryViewType(\'all\')" class="px-4 py-1.5 rounded-full text-sm font-medium '
+    + (svt === 'all' ? 'bg-purple-600 text-white' : 'bg-white text-gray-600 border') + '">'
+    + '🏥 全体（合算）</button>'
+    + '</div>';
+
   mc.innerHTML = '<h1 class="text-xl font-bold text-gray-800 mb-4">院全体サマリー</h1>'
-    + typeToggleHtml()
+    + toggleHtml
     + '<div id="summary-body">読み込み中...</div>';
 
-  const type = state.staffType;
-  loadAllStaffDataForSummary(type);
+  if (svt === 'all') {
+    loadCombinedSummary_();
+  } else {
+    loadAllStaffDataForSummary(svt);
+  }
+}
+
+function setSummaryViewType(type) {
+  state.summaryViewType = type;
+  renderSummary();
 }
 
 function loadAllStaffDataForSummary(type) {
-  // クライアントキャッシュが有れば即レンダリング
   if (state.summaryCache[type]) {
     renderSummaryContent(state.summaryCache[type], type);
     return;
   }
-
-  // GAS側で集計済みデータを1リクエストで取得（旧: スタッフ人数分のリクエスト）
   google.script.run
     .withSuccessHandler(function(json) {
       state.summaryCache[type] = JSON.parse(json);
@@ -1009,6 +1149,98 @@ function loadAllStaffDataForSummary(type) {
     .getSummaryData(type);
 }
 
+function loadCombinedSummary_() {
+  const hasDr = !!state.summaryCache.dr;
+  const hasDh = !!state.summaryCache.dh;
+
+  if (hasDr && hasDh) { renderCombinedSummary_(); return; }
+
+  var pending = (hasDr ? 0 : 1) + (hasDh ? 0 : 1);
+  function onDone() { if (--pending === 0) renderCombinedSummary_(); }
+  function onErr(e) {
+    document.getElementById('summary-body').innerHTML = '<div class="text-red-500">エラー: ' + e.message + '</div>';
+  }
+
+  if (!hasDr) {
+    google.script.run
+      .withSuccessHandler(function(json) { state.summaryCache.dr = JSON.parse(json); onDone(); })
+      .withFailureHandler(onErr).getSummaryData('dr');
+  }
+  if (!hasDh) {
+    google.script.run
+      .withSuccessHandler(function(json) { state.summaryCache.dh = JSON.parse(json); onDone(); })
+      .withFailureHandler(onErr).getSummaryData('dh');
+  }
+}
+
+function renderCombinedSummary_() {
+  const merged  = mergeSummaryData_(state.summaryCache.dr || [], state.summaryCache.dh || []);
+  const display = merged.slice(-12);
+  const labels  = display.map(function(m) { return m.month; });
+
+  document.getElementById('summary-body').innerHTML =
+    '<div class="grid grid-cols-1 gap-4">'
+    + '<div class="card p-4"><h3 class="text-sm font-semibold text-gray-700 mb-3">院全体 合計売上（Dr+DH 積み上げ）</h3><canvas id="chart-combined-sales" height="180"></canvas></div>'
+    + '<div class="grid grid-cols-3 gap-4">'
+    + '<div class="card p-4"><h3 class="text-sm font-semibold text-gray-700 mb-3">Dr 平均自費率（月次）</h3><canvas id="chart-combined-dr-second" height="200"></canvas></div>'
+    + '<div class="card p-4"><h3 class="text-sm font-semibold text-gray-700 mb-3">DH 平均時間単価（月次）</h3><canvas id="chart-combined-dh-second" height="200"></canvas></div>'
+    + '<div class="card p-4"><h3 class="text-sm font-semibold text-gray-700 mb-3">Dr・DH 平均中断率（月次）</h3><canvas id="chart-combined-dropout" height="200"></canvas></div>'
+    + '</div></div>';
+
+  setTimeout(function() {
+    // 積み上げ棒グラフ
+    destroyChart('chart-combined-sales');
+    var salesCtx = document.getElementById('chart-combined-sales');
+    if (salesCtx) {
+      state.charts['chart-combined-sales'] = new Chart(salesCtx, {
+        type: 'bar',
+        data: {
+          labels: labels,
+          datasets: [
+            { label: 'Dr 合計売上', data: display.map(function(m) { return m.drSales; }), backgroundColor: 'rgba(59,130,246,0.7)', stack: 's' },
+            { label: 'DH 合計売上', data: display.map(function(m) { return m.dhSales; }), backgroundColor: 'rgba(16,185,129,0.7)', stack: 's' }
+          ]
+        },
+        options: {
+          responsive: true,
+          plugins: { legend: { position: 'top' } },
+          scales: { x: { stacked: true }, y: { stacked: true, title: { display: true, text: '円' } } }
+        }
+      });
+    }
+    createLineChart('chart-combined-dr-second', labels,
+      [{ label: 'Dr平均自費率(%)', data: display.map(function(m) { return m.drAvgSecond; }), borderColor: '#3b82f6', tension: 0.3 }], '%'
+    );
+    createLineChart('chart-combined-dh-second', labels,
+      [{ label: 'DH平均時間単価(円)', data: display.map(function(m) { return m.dhAvgSecond; }), borderColor: '#10b981', tension: 0.3 }], '円'
+    );
+    createLineChart('chart-combined-dropout', labels, [
+      { label: 'Dr平均中断率(%)', data: display.map(function(m) { return m.drDropout; }), borderColor: '#3b82f6', tension: 0.3 },
+      { label: 'DH平均中断率(%)', data: display.map(function(m) { return m.dhDropout; }), borderColor: '#10b981', tension: 0.3 }
+    ], '%');
+  }, 0);
+}
+
+function mergeSummaryData_(drData, dhData) {
+  var map = {};
+  drData.forEach(function(m) {
+    map[m.month] = { month: m.month, drSales: m.totalSalesSum, dhSales: 0,
+      drAvgSecond: m.avgSecondMetric, dhAvgSecond: 0, drDropout: m.avgDropoutRate, dhDropout: 0 };
+  });
+  dhData.forEach(function(m) {
+    if (map[m.month]) {
+      map[m.month].dhSales     = m.totalSalesSum;
+      map[m.month].dhAvgSecond = m.avgSecondMetric;
+      map[m.month].dhDropout   = m.avgDropoutRate;
+    } else {
+      map[m.month] = { month: m.month, drSales: 0, dhSales: m.totalSalesSum,
+        drAvgSecond: 0, dhAvgSecond: m.avgSecondMetric, drDropout: 0, dhDropout: m.avgDropoutRate };
+    }
+  });
+  return Object.keys(map).map(function(k) { return map[k]; })
+    .sort(function(a, b) { return parseMonthNum_(a.month) - parseMonthNum_(b.month); });
+}
+
 function renderSummaryContent(summaryData, type) {
   const display       = summaryData.slice(-12);
   const labels        = display.map(function(m) { return m.month; });
@@ -1018,8 +1250,7 @@ function renderSummaryContent(summaryData, type) {
 
   setTimeout(function() {
     createBarChart('chart-total-sales', labels,
-      [{ label: '院全体合計売上（円）', data: totalSalesArr, backgroundColor: 'rgba(59,130,246,0.6)' }],
-      '円'
+      [{ label: '院全体合計売上（円）', data: totalSalesArr, backgroundColor: 'rgba(59,130,246,0.6)' }], '円'
     );
     createLineChart('chart-avg-second', labels,
       [{ label: type === 'dr' ? '平均自費率(%)' : '平均時間単価(円)', data: avgSecondArr, borderColor: '#10b981', tension: 0.3 }]
@@ -1245,6 +1476,181 @@ function doDeletePlan(planId, staffName) {
     })
     .withFailureHandler(function(e) { showToast('削除失敗: ' + e.message, 'error'); })
     .deletePlan(planId);
+}
+
+// ================================================================
+// データチャット（フローティングパネル）
+// ================================================================
+function toggleChatPanel() {
+  var panel = document.getElementById('chat-panel');
+  var fab   = document.getElementById('chat-fab');
+  state.chatPanelOpen = !state.chatPanelOpen;
+  if (state.chatPanelOpen) {
+    panel.style.transform = 'translateX(0)';
+    fab.innerHTML = '✕';
+    fab.style.background = '#1d4ed8';
+    renderChatMessages_();
+    renderChatSuggestions_();
+    setTimeout(function() {
+      var inp = document.getElementById('chat-input');
+      if (inp) inp.focus();
+    }, 320);
+  } else {
+    panel.style.transform = 'translateX(100%)';
+    fab.innerHTML = '💬';
+    fab.style.background = '';
+  }
+}
+
+const CHAT_SUGGESTIONS = [
+  '先月の自費率が最も高いDrは誰ですか？',
+  'Dr全員の最新月の売上を比較してください',
+  '中断率が高いDHは誰ですか？',
+  '院全体の売上トレンドを教えてください',
+  'DHの最新月の時間単価ランキングを出してください',
+];
+
+function renderChat() {
+  var mc = document.getElementById('main-content');
+  mc.innerHTML = ''
+    + '<div class="flex items-center justify-between mb-4">'
+    +   '<h1 class="text-xl font-bold text-gray-800">💬 データチャット</h1>'
+    +   '<button onclick="clearChatHistory()" class="text-xs text-gray-400 hover:text-red-500 border rounded px-2 py-1">履歴クリア</button>'
+    + '</div>'
+    + '<p class="text-sm text-gray-500 mb-3">スプレッドシートのデータについて自由に質問できます。</p>'
+    + '<div id="chat-messages" class="card p-4 mb-3 overflow-y-auto" style="min-height:280px;max-height:58vh;"></div>'
+    + '<div id="chat-suggestions" class="flex flex-wrap gap-2 mb-3"></div>'
+    + '<div class="card p-3">'
+    +   '<div class="flex gap-2">'
+    +     '<input type="text" id="chat-input"'
+    +       ' class="flex-1 border rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-300"'
+    +       ' placeholder="例: 先月の自費率トップのDrは？"'
+    +       ' onkeydown="if(event.key===\'Enter\' && !event.isComposing) sendChatMessage()">'
+    +     '<button id="chat-send-btn" onclick="sendChatMessage()"'
+    +       ' class="bg-blue-600 text-white px-4 py-2 rounded-lg text-sm font-medium hover:bg-blue-700 disabled:opacity-40 whitespace-nowrap">'
+    +       '送信</button>'
+    +   '</div>'
+    + '</div>';
+
+  renderChatMessages_();
+  renderChatSuggestions_();
+}
+
+function renderChatMessages_() {
+  var el = document.getElementById('chat-messages');
+  if (!el) return;
+
+  if (!state.chatHistory.length) {
+    el.innerHTML = '<div class="flex flex-col items-center justify-center h-40 text-gray-400">'
+      + '<div class="text-4xl mb-2">🦷</div>'
+      + '<div class="text-sm">下の入力欄またはサンプル質問から始めてください</div>'
+      + '</div>';
+    return;
+  }
+
+  el.innerHTML = state.chatHistory.map(function(m) {
+    var isUser = m.role === 'user';
+    return '<div class="flex ' + (isUser ? 'justify-end' : 'justify-start') + ' mb-3">'
+      + '<div class="max-w-[85%] ' + (isUser
+          ? 'bg-blue-600 text-white rounded-2xl rounded-br-sm px-4 py-2.5 text-sm'
+          : 'bg-white border rounded-2xl rounded-bl-sm px-4 py-2.5 text-sm text-gray-800 shadow-sm') + '">'
+      + '<div class="whitespace-pre-wrap leading-relaxed">' + escapeHtml_(m.text) + '</div>'
+      + '</div>'
+      + '</div>';
+  }).join('');
+
+  el.scrollTop = el.scrollHeight;
+}
+
+function renderChatSuggestions_() {
+  var el = document.getElementById('chat-suggestions');
+  if (!el) return;
+  if (state.chatHistory.length > 0) { el.innerHTML = ''; return; }
+  el.innerHTML = CHAT_SUGGESTIONS.map(function(s) {
+    return '<button onclick="useSuggestion(\'' + s.replace(/'/g, "\\'") + '\')"'
+      + ' class="text-xs bg-white border rounded-full px-3 py-1.5 text-gray-600 hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700">'
+      + s + '</button>';
+  }).join('');
+}
+
+function useSuggestion(text) {
+  var input = document.getElementById('chat-input');
+  if (input) { input.value = text; input.focus(); }
+}
+
+function sendChatMessage() {
+  var input = document.getElementById('chat-input');
+  if (!input) return;
+  var text = input.value.trim();
+  if (!text) return;
+
+  var btn = document.getElementById('chat-send-btn');
+  input.value   = '';
+  input.disabled = true;
+  if (btn) btn.disabled = true;
+
+  state.chatHistory.push({ role: 'user', text: text });
+  renderChatMessages_();
+  renderChatSuggestions_();
+
+  // 思考中インジケーターを追加
+  var msgEl = document.getElementById('chat-messages');
+  if (msgEl) {
+    msgEl.insertAdjacentHTML('beforeend',
+      '<div id="chat-thinking" class="flex justify-start mb-3">'
+      + '<div class="bg-white border rounded-2xl rounded-bl-sm px-4 py-3 text-sm text-gray-400 shadow-sm">'
+      + '<span class="inline-flex gap-1">'
+      + '<span class="animate-bounce" style="animation-delay:0ms">●</span>'
+      + '<span class="animate-bounce" style="animation-delay:150ms">●</span>'
+      + '<span class="animate-bounce" style="animation-delay:300ms">●</span>'
+      + '</span>'
+      + '</div></div>');
+    msgEl.scrollTop = msgEl.scrollHeight;
+  }
+
+  var historyForApi = state.chatHistory.slice(0, -1);  // 今送ったユーザーメッセージを除く
+
+  google.script.run
+    .withSuccessHandler(function(reply) {
+      var thinking = document.getElementById('chat-thinking');
+      if (thinking) thinking.remove();
+
+      state.chatHistory.push({ role: 'model', text: reply });
+      renderChatMessages_();
+
+      var inp = document.getElementById('chat-input');
+      var b   = document.getElementById('chat-send-btn');
+      if (inp) inp.disabled = false;
+      if (b)   b.disabled   = false;
+      if (inp) inp.focus();
+    })
+    .withFailureHandler(function(e) {
+      var thinking = document.getElementById('chat-thinking');
+      if (thinking) thinking.remove();
+
+      state.chatHistory.push({ role: 'model', text: 'エラーが発生しました: ' + e.message });
+      renderChatMessages_();
+
+      var inp = document.getElementById('chat-input');
+      var b   = document.getElementById('chat-send-btn');
+      if (inp) inp.disabled = false;
+      if (b)   b.disabled   = false;
+    })
+    .chatWithBot(text, JSON.stringify(historyForApi));
+}
+
+function clearChatHistory() {
+  state.chatHistory = [];
+  renderChatMessages_();
+  renderChatSuggestions_();
+}
+
+function escapeHtml_(str) {
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
 }
 
 // ================================================================

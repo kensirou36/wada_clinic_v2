@@ -112,7 +112,49 @@ function clearDataCache() {
   cache.remove('avg_dh');
   cache.remove('summary_dr');
   cache.remove('summary_dh');
+  cache.remove('allmonths_dr');
+  cache.remove('allmonths_dh');
   return true;
+}
+
+/**
+ * 全スタッフの全月データを返す（ダッシュボード月選択用）
+ * @param {string} staffType - 'dr' | 'dh'
+ * @returns {string} JSON: [{name, months:[...]}]
+ */
+function getAllStaffAllMonths(staffType) {
+  const cacheKey = 'allmonths_' + staffType;
+  const cache    = CacheService.getScriptCache();
+  const cached   = cache.get(cacheKey);
+  if (cached) return cached;
+
+  const id     = staffType === 'dr' ? DR_SPREADSHEET_ID : DH_SPREADSHEET_ID;
+  const ss     = SpreadsheetApp.openById(id);
+  const sheets = ss.getSheets().filter(function(s) {
+    return !isExcludedSheet_(s, staffType);
+  });
+
+  const results = sheets.map(function(sheet) {
+    const name = sheet.getName();
+    try {
+      const lastRow = sheet.getLastRow();
+      if (lastRow < 1) return { name: name, months: [] };
+      const lastCol   = sheet.getLastColumn();
+      const allValues = sheet.getRange(1, 1, lastRow, lastCol).getValues();
+      const colMap    = buildColMapAuto_(allValues);
+      const months    = allValues
+        .filter(function(row) { return isMonthValue_(row[0]); })
+        .map(function(row) { return parseDataRow_(row, colMap, staffType); })
+        .filter(hasData_);
+      return { name: name, months: months };
+    } catch (e) {
+      return { name: name, months: [] };
+    }
+  });
+
+  const json = JSON.stringify(results);
+  cache.put(cacheKey, json, CACHE_TTL_STAFF);
+  return json;
 }
 
 /**
