@@ -23,11 +23,22 @@ function chatWithBot(userMessage, historyJson) {
     throw new Error('Gemini APIキーが未設定です（スクリプトプロパティ: GEMINI_API_KEY）');
   }
 
+  // userMessage の検証
+  if (!userMessage || typeof userMessage !== 'string' || userMessage.trim() === '') {
+    throw new Error('メッセージが空または無効です');
+  }
+
   // 表示用履歴 → Gemini用フォーマットに変換（テキストターンのみ）
+  // text が null/undefined/空 の場合は JSON.stringify で {} になりAPIエラーになるためフィルタする
   var displayHistory = historyJson ? JSON.parse(historyJson) : [];
-  var contents = displayHistory.map(function(m) {
-    return { role: m.role, parts: [{ text: m.text }] };
-  });
+  var contents = displayHistory
+    .filter(function(m) {
+      return m.text != null && String(m.text).trim().length > 0 &&
+             (m.role === 'user' || m.role === 'model');
+    })
+    .map(function(m) {
+      return { role: m.role, parts: [{ text: String(m.text) }] };
+    });
   contents.push({ role: 'user', parts: [{ text: userMessage }] });
 
   var tools             = [buildToolDefinitions_()];
@@ -48,7 +59,11 @@ function chatWithBot(userMessage, historyJson) {
     });
 
     var result = JSON.parse(response.getContentText());
-    if (result.error) throw new Error('Gemini APIエラー: ' + result.error.message);
+    if (result.error) {
+      var debugInfo = ' [contents=' + contents.length + '件, contents[0].parts[0]=' +
+        JSON.stringify(contents[0] && contents[0].parts && contents[0].parts[0]).slice(0, 80) + ']';
+      throw new Error('Gemini APIエラー: ' + result.error.message + debugInfo);
+    }
 
     var parts     = result.candidates[0].content.parts;
     var funcCalls = parts.filter(function(p) { return !!p.functionCall; });
@@ -171,10 +186,11 @@ function dispatchTool_(name, args) {
       return readStaffSheetViaServiceAccount_(args.staff_name, args.staff_type);
 
     case 'get_all_latest_data':
-      return JSON.parse(getLatestMonthAllStaff(args.staff_type));
+      // functionResponse.response はオブジェクト(Struct)のみ対応、配列不可のためラップする
+      return { data: JSON.parse(getLatestMonthAllStaff(args.staff_type)) };
 
     case 'get_clinic_monthly_summary':
-      return JSON.parse(getSummaryData(args.staff_type));
+      return { data: JSON.parse(getSummaryData(args.staff_type)) };
 
     default:
       throw new Error('不明なツール: ' + name);

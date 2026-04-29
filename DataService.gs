@@ -37,25 +37,14 @@ function getLatestMonthAllStaff(staffType) {
   const results = sheets.map(function(sheet) {
     const name = sheet.getName();
     try {
-      const lastRow = sheet.getLastRow();
-      if (lastRow < 1) return { name: name, latest: null };
-      const lastCol = sheet.getLastColumn();
-      if (lastCol < 1) return { name: name, latest: null };
+      const allVals = sheet.getDataRange().getValues();
+      if (allVals.length < 1) return { name: name, latest: null };
 
-      // ヘッダー候補（先頭3行）を読んでカラムマップ構築
-      const headerEnd  = Math.min(3, lastRow);
-      const headerVals = sheet.getRange(1, 1, headerEnd, lastCol).getValues();
-      const colMap     = buildColMapAuto_(headerVals);
-
-      // 末尾15行読む（将来月の空行が多い場合でも最新有効データを拾えるよう余裕を持つ）
-      const dataStart  = Math.max(headerEnd + 1, lastRow - 14);
-      const dataCount  = lastRow - dataStart + 1;
-      const dataVals   = sheet.getRange(dataStart, 1, dataCount, lastCol).getValues();
-
-      const months = dataVals
+      const colMap = buildColMapAuto_(allVals);
+      const months = allVals
         .filter(function(row) { return isMonthValue_(row[0]); })
         .map(function(row) { return parseDataRow_(row, colMap, staffType); })
-        .filter(hasData_); // 売上がすべて0の空行（将来月プレースホルダー）を除外
+        .filter(hasData_);
 
       return { name: name, latest: months.length ? months[months.length - 1] : null };
     } catch (e) {
@@ -84,11 +73,8 @@ function getStaffMonthlyData(staffName, staffType) {
 
   if (!sheet) throw new Error('シート「' + staffName + '」が見つかりません');
 
-  const lastRow = sheet.getLastRow();
-  if (lastRow < 1) return JSON.stringify({ name: staffName, type: staffType, months: [] });
-
-  const lastCol   = sheet.getLastColumn();
-  const allValues = sheet.getRange(1, 1, lastRow, lastCol).getValues();
+  const allValues = sheet.getDataRange().getValues();
+  if (allValues.length < 1) return JSON.stringify({ name: staffName, type: staffType, months: [] });
 
   const colMap = buildColMapAuto_(allValues);
   const months = allValues
@@ -114,7 +100,87 @@ function clearDataCache() {
   cache.remove('summary_dh');
   cache.remove('allmonths_dr');
   cache.remove('allmonths_dh');
+  cache.remove('approp_dr');
   return true;
+}
+
+// 院長・副院長のシート名（実際のシート名に合わせる）
+const DR_DIRECTORS_GAS = ['院長', '副院長'];
+
+/**
+ * 全Drの適正割合データを月別で取得する。
+ * 全シート共通テンプレートを前提に getDataRange() で1回読み取り:
+ *   - 保険適正割合: colMap['保険適正割合'] = col21(V)
+ *   - 自費適正割合: colMap['自費適正割合'] = col22(W)  ← 院長・副院長のみ使用
+ *   - 矯正自費割合: 矯正(col10) ÷ 自費売上(col2) で計算 ← その他Dr
+ *   - 矯正以外自費割合: (自費売上 - 矯正) ÷ 自費売上  ← その他Dr
+ */
+function getAppropriateRatiosAllDr() {
+  const cacheKey = 'approp_dr';
+  const cache    = CacheService.getScriptCache();
+  const cached   = cache.get(cacheKey);
+  if (cached) return cached;
+
+  const ss     = SpreadsheetApp.openById(DR_SPREADSHEET_ID);
+  const sheets = ss.getSheets().filter(function(s) { return !isExcludedSheet_(s, 'dr'); });
+
+  var results = sheets.map(function(sheet) {
+    const name       = sheet.getName();
+    const isDirector = DR_DIRECTORS_GAS.indexOf(name) !== -1;
+    try {
+      var allVals = sheet.getDataRange().getValues();
+      if (allVals.length < 1) return { name: name, isDirector: isDirector, months: [] };
+
+      var colMap = buildColMapAuto_(allVals);
+      var ci = function(key, fallback) {
+        return colMap[key] !== undefined ? colMap[key] : fallback;
+      };
+
+      var idxInsRatio  = ci('保険適正割合', 21);
+      var idxSpRatio   = ci('自費適正割合', 22);
+      var idxSelfPay   = ci('自費売上',     2);
+      var idxOrtho     = ci('矯正',        10);
+      var idxTotal     = ci('総売上',       3);
+
+      var months = [];
+      allVals.forEach(function(row) {
+        if (!isMonthValue_(row[0])) return;
+        if (toNum_(row[idxTotal]) <= 0) return;  // 将来月・空行を除外
+
+        var mv = row[0];
+        var monthStr = mv instanceof Date
+          ? mv.getFullYear() + '年' + (mv.getMonth() + 1) + '月'
+          : String(mv);
+
+        var insRatio = toNum_(row[idxInsRatio]);
+        var selfPay  = toNum_(row[idxSelfPay]);
+        var ortho    = toNum_(row[idxOrtho]);
+
+        if (isDirector) {
+          months.push({
+            month:    monthStr,
+            insRatio: insRatio,
+            spRatio:  toNum_(row[idxSpRatio])
+          });
+        } else {
+          months.push({
+            month:         monthStr,
+            insRatio:      insRatio,
+            orthoRatio:    selfPay > 0 ? ortho / selfPay : 0,
+            nonOrthoRatio: selfPay > 0 ? (selfPay - ortho) / selfPay : 0
+          });
+        }
+      });
+
+      return { name: name, isDirector: isDirector, months: months };
+    } catch(e) {
+      return { name: name, isDirector: isDirector, months: [], error: e.message };
+    }
+  });
+
+  var json = JSON.stringify(results);
+  cache.put(cacheKey, json, CACHE_TTL_STAFF);  // 30分キャッシュ（適正割合は頻繁に変わらない）
+  return json;
 }
 
 /**
@@ -137,12 +203,10 @@ function getAllStaffAllMonths(staffType) {
   const results = sheets.map(function(sheet) {
     const name = sheet.getName();
     try {
-      const lastRow = sheet.getLastRow();
-      if (lastRow < 1) return { name: name, months: [] };
-      const lastCol   = sheet.getLastColumn();
-      const allValues = sheet.getRange(1, 1, lastRow, lastCol).getValues();
-      const colMap    = buildColMapAuto_(allValues);
-      const months    = allValues
+      const allValues = sheet.getDataRange().getValues();
+      if (allValues.length < 1) return { name: name, months: [] };
+      const colMap = buildColMapAuto_(allValues);
+      const months = allValues
         .filter(function(row) { return isMonthValue_(row[0]); })
         .map(function(row) { return parseDataRow_(row, colMap, staffType); })
         .filter(hasData_);
@@ -201,14 +265,10 @@ function getClinicAverageMonthly(staffType) {
 
   sheets.forEach(function(sheet) {
     try {
-      var lastRow = sheet.getLastRow();
-      if (lastRow < 1) return;
-      var lastCol = sheet.getLastColumn();
-      if (lastCol < 1) return;
-
-      var allValues = sheet.getRange(1, 1, lastRow, lastCol).getValues();
-      var colMap    = buildColMapAuto_(allValues);
-      var months    = allValues
+      var allValues = sheet.getDataRange().getValues();
+      if (allValues.length < 1) return;
+      var colMap = buildColMapAuto_(allValues);
+      var months = allValues
         .filter(function(row) { return isMonthValue_(row[0]); })
         .map(function(row) { return parseDataRow_(row, colMap, staffType); })
         .filter(hasData_);
@@ -269,14 +329,10 @@ function getSummaryData(staffType) {
 
   sheets.forEach(function(sheet) {
     try {
-      var lastRow = sheet.getLastRow();
-      if (lastRow < 1) return;
-      var lastCol = sheet.getLastColumn();
-      if (lastCol < 1) return;
-
-      var allValues = sheet.getRange(1, 1, lastRow, lastCol).getValues();
-      var colMap    = buildColMapAuto_(allValues);
-      var months    = allValues
+      var allValues = sheet.getDataRange().getValues();
+      if (allValues.length < 1) return;
+      var colMap = buildColMapAuto_(allValues);
+      var months = allValues
         .filter(function(row) { return isMonthValue_(row[0]); })
         .map(function(row) { return parseDataRow_(row, colMap, staffType); })
         .filter(hasData_);
@@ -481,6 +537,173 @@ function toNum_(val) {
  * ・シート名の文字コードも表示（見た目が同じでも別文字の場合に発覚する）
  * ・除外リストに引っかかっているかどうかも表示
  */
+/**
+ * Dr適正割合ダッシュボードで「データなし」になる原因を詳細調査する
+ * GASエディタから手動実行 → ログで確認
+ *
+ * 調査内容:
+ *   1. シート名とDR_DIRECTORS_GASの完全一致確認（不可視文字・スペース検出）
+ *   2. 指定レンジ（V/W列 or AA/AB/AC列）に実際に値があるか
+ *   3. シート全体をスキャンして「どの行・列」に数値データがあるか
+ */
+function debug_checkAppropriateRanges() {
+  var ss     = SpreadsheetApp.openById(DR_SPREADSHEET_ID);
+  var sheets = ss.getSheets().filter(function(s) { return !isExcludedSheet_(s, 'dr'); });
+
+  console.log('DR_DIRECTORS_GAS = ' + JSON.stringify(DR_DIRECTORS_GAS));
+  console.log('スタッフシート数: ' + sheets.length);
+
+  sheets.forEach(function(sheet) {
+    var name  = sheet.getName();
+    var isDir = DR_DIRECTORS_GAS.indexOf(name) !== -1;
+
+    // ---- 1. シート名の文字コード（不可視文字・スペース検出）----
+    var codes = name.split('').map(function(c) {
+      return 'U+' + c.charCodeAt(0).toString(16).toUpperCase().padStart(4, '0');
+    }).join(' ');
+
+    console.log('');
+    console.log('━━━ ' + name + ' (' + (isDir ? '【院長・副院長】' : 'その他Dr') + ') ━━━');
+    console.log('  文字コード: ' + codes);
+    console.log('  DR_DIRECTORS_GAS に一致: ' + isDir);
+
+    try {
+      // ---- 2. 指定レンジの確認 ----
+      if (isDir) {
+        var vw = sheet.getRange('V3:W26').getValues();
+        var vNonZero = vw.filter(function(r) { return toNum_(r[0]) !== 0; });
+        var wNonZero = vw.filter(function(r) { return toNum_(r[1]) !== 0; });
+        console.log('  [指定レンジ] V3:W26');
+        console.log('    V列(保険適正) 先頭3行: ' + JSON.stringify(vw.slice(0,3).map(function(r){return r[0];})));
+        console.log('    W列(自費適正) 先頭3行: ' + JSON.stringify(vw.slice(0,3).map(function(r){return r[1];})));
+        console.log('    V列に値のある行数: ' + vNonZero.length + '/24, W列: ' + wNonZero.length + '/24');
+      } else {
+        var ac = sheet.getRange('AA36:AC59').getValues();
+        var aaNZ = ac.filter(function(r) { return toNum_(r[0]) !== 0; });
+        var abNZ = ac.filter(function(r) { return toNum_(r[1]) !== 0; });
+        var acNZ = ac.filter(function(r) { return toNum_(r[2]) !== 0; });
+        console.log('  [指定レンジ] AA36:AC59');
+        console.log('    AA列(保険適正) 先頭3行: ' + JSON.stringify(ac.slice(0,3).map(function(r){return r[0];})));
+        console.log('    AB列(矯正以外) 先頭3行: ' + JSON.stringify(ac.slice(0,3).map(function(r){return r[1];})));
+        console.log('    AC列(矯正)    先頭3行: ' + JSON.stringify(ac.slice(0,3).map(function(r){return r[2];})));
+        console.log('    AA列値あり: ' + aaNZ.length + '/24, AB: ' + abNZ.length + '/24, AC: ' + acNZ.length + '/24');
+      }
+
+      // ---- 3. シート全体スキャン（どこに数値データがあるか）----
+      var allVals  = sheet.getDataRange().getValues();
+      var lastRow  = allVals.length;
+      var lastCol  = allVals[0] ? allVals[0].length : 0;
+      console.log('  [シート全体] ' + lastRow + '行 × ' + lastCol + '列');
+
+      // 数値が入っている行・列の範囲を検出（先頭30行 × 先頭30列）
+      var scanRows = Math.min(lastRow, 70);
+      var scanCols = Math.min(lastCol, 35);
+      var colsWithData = {};
+      for (var r = 0; r < scanRows; r++) {
+        for (var c = 0; c < scanCols; c++) {
+          var v = allVals[r] ? allVals[r][c] : '';
+          if (v !== '' && v !== null && v !== 0 && toNum_(v) !== 0) {
+            if (!colsWithData[c]) colsWithData[c] = { rows: [], sample: null };
+            colsWithData[c].rows.push(r + 1);
+            if (!colsWithData[c].sample) colsWithData[c].sample = v;
+          }
+        }
+      }
+
+      // 列番号 → 列名（A,B,...,Z,AA,...）に変換
+      function colName(i) {
+        if (i < 26) return String.fromCharCode(65 + i);
+        return String.fromCharCode(64 + Math.floor(i/26)) + String.fromCharCode(65 + (i%26));
+      }
+
+      var colSummary = Object.keys(colsWithData).map(function(c) {
+        var ci = parseInt(c);
+        var rows = colsWithData[c].rows;
+        var range = rows[0] + '〜' + rows[rows.length-1] + '行(' + rows.length + '件)';
+        return colName(ci) + '列:' + range + ' 例=' + colsWithData[c].sample;
+      });
+      console.log('  [数値のある列] ' + (colSummary.length ? colSummary.join(' / ') : '（なし）'));
+
+    } catch(e) {
+      console.log('  エラー: ' + e.message);
+    }
+  });
+
+  console.log('');
+  console.log('=== 調査完了 ===');
+  console.log('「値あり: 0/24」の場合 → 指定した行・列にデータが存在しない');
+  console.log('「数値のある列」を確認して、実際のデータ位置を教えてください');
+}
+
+/**
+ * その他Dr（木下・野田・赤井・廣田）のシート構造を詳しく調べる
+ * GASエディタから手動実行 → ログで確認
+ */
+function debug_checkOtherDrSheets() {
+  var targetNames = ['木下', '野田', '赤井', '廣田'];
+  var ss = SpreadsheetApp.openById(DR_SPREADSHEET_ID);
+
+  // 実際のシート名から対象を探す（部分一致も考慮）
+  var allSheets = ss.getSheets().filter(function(s) { return !isExcludedSheet_(s, 'dr'); });
+
+  targetNames.forEach(function(target) {
+    var sheet = allSheets.find(function(s) { return s.getName().indexOf(target) !== -1; });
+    if (!sheet) {
+      console.log('【' + target + '】シートが見つかりません');
+      return;
+    }
+
+    var name = sheet.getName();
+    console.log('');
+    console.log('━━━ ' + name + ' ━━━');
+
+    // シート全体のサイズ
+    var lastRow = sheet.getLastRow();
+    var lastCol = sheet.getLastColumn();
+    console.log('最終行: ' + lastRow + ', 最終列: ' + lastCol + ' (' + colName_(lastCol - 1) + '列)');
+
+    // 先頭5行の構造を確認
+    var top5 = sheet.getRange(1, 1, Math.min(5, lastRow), Math.min(lastCol, 30)).getValues();
+    top5.forEach(function(row, i) {
+      var nonEmpty = row.map(function(v, ci) { return v !== '' ? colName_(ci) + ':' + v : null; }).filter(Boolean);
+      console.log('行' + (i+1) + ': ' + nonEmpty.slice(0, 8).join(', '));
+    });
+
+    // 行3のデータ（最初のデータ行）
+    if (lastRow >= 3) {
+      var row3 = sheet.getRange(3, 1, 1, Math.min(lastCol, 30)).getValues()[0];
+      console.log('行3 全列: ' + row3.map(function(v, i) { return v !== '' && v !== 0 ? colName_(i) + '=' + v : null; }).filter(Boolean).join(', '));
+    }
+
+    // AA36:AC59 の確認（指定された範囲）
+    if (lastRow >= 36 && lastCol >= 27) {
+      var acRange = sheet.getRange('AA36:AC59').getValues();
+      var hasData = acRange.filter(function(r) { return r[0] !== '' || r[1] !== '' || r[2] !== ''; });
+      console.log('AA36:AC59 に値のある行数: ' + hasData.length + '/24');
+      if (hasData.length > 0) {
+        console.log('  先頭3行: ' + JSON.stringify(hasData.slice(0, 3)));
+      }
+    } else {
+      console.log('AA列(' + lastCol + '列まで) または36行目が存在しない → AA36:AC59 は範囲外');
+    }
+
+    // V列(21)・W列(22) の確認（院長と同じ列）
+    if (lastCol >= 22) {
+      var vwRange = sheet.getRange('V3:W26').getValues();
+      var vwData = vwRange.filter(function(r) { return toNum_(r[0]) !== 0 || toNum_(r[1]) !== 0; });
+      console.log('V3:W26（院長と同じ列）に値のある行数: ' + vwData.length + '/24');
+      if (vwData.length > 0) {
+        console.log('  先頭: V=' + vwData[0][0] + ' W=' + vwData[0][1]);
+      }
+    }
+  });
+
+  function colName_(i) {
+    if (i < 26) return String.fromCharCode(65 + i);
+    return String.fromCharCode(64 + Math.floor(i/26)) + String.fromCharCode(65 + (i%26));
+  }
+}
+
 function debug_listAllSheets() {
   ['dr', 'dh'].forEach(function(type) {
     var id       = type === 'dr' ? DR_SPREADSHEET_ID : DH_SPREADSHEET_ID;
@@ -514,6 +737,63 @@ function debug_listAllSheets() {
     var staffNames = getAllStaffNames(type);
     console.log('→ アプリに表示されるスタッフ (' + staffNames.length + '名): ' + JSON.stringify(staffNames));
   });
+}
+
+/**
+ * ダッシュボードとサマリーの月別合計売上を比較する。
+ * GASエディタから直接実行し、ログで差異を確認する。
+ */
+function debug_compareMonthlyTotal() {
+  var type = 'dh';
+
+  // キャッシュをバイパスして直接計算
+  var id     = DH_SPREADSHEET_ID;
+  var ss     = SpreadsheetApp.openById(id);
+  var sheets = ss.getSheets().filter(function(s) { return !isExcludedSheet_(s, type); });
+
+  // --- ダッシュボードパス（getAllStaffAllMonths と同じ処理）---
+  var dashMap = {}; // month -> [totalSales]
+  // --- サマリーパス（getSummaryData と同じ処理）---
+  var sumMap  = {}; // month -> [totalSales]
+
+  sheets.forEach(function(sheet) {
+    var name = sheet.getName();
+    try {
+      var allVals = sheet.getDataRange().getValues();
+      if (allVals.length < 1) return;
+      var colMap = buildColMapAuto_(allVals);
+      var months = allVals
+        .filter(function(row) { return isMonthValue_(row[0]); })
+        .map(function(row) { return parseDataRow_(row, colMap, type); })
+        .filter(hasData_);
+
+      months.forEach(function(m) {
+        // ダッシュボードパス：全月データを保持
+        if (!dashMap[m.month]) dashMap[m.month] = [];
+        dashMap[m.month].push({ name: name, val: m.totalSales || 0 });
+        // サマリーパス：合計のみ
+        if (!sumMap[m.month])  sumMap[m.month] = 0;
+        sumMap[m.month] += (m.totalSales || 0);
+      });
+    } catch (e) {
+      console.log('シート読み取りエラー:', name, e.message);
+    }
+  });
+
+  // 月一覧を並べて比較
+  var allMonths = Object.keys(dashMap).sort(function(a, b) { return a < b ? -1 : 1; });
+  console.log('=== DH 月別合計売上 比較 ===');
+  console.log('除外後スタッフシート数:', sheets.length);
+  allMonths.forEach(function(month) {
+    var dashTotal = dashMap[month].reduce(function(s, d) { return s + d.val; }, 0);
+    var sumTotal  = Math.round(sumMap[month]);
+    var diff      = dashTotal - sumTotal;
+    console.log(month + ' | dashboard=' + dashTotal + ' | summary=' + sumTotal + ' | 差=' + diff);
+    if (diff !== 0) {
+      console.log('  内訳:', JSON.stringify(dashMap[month]));
+    }
+  });
+  console.log('対象シート:', sheets.map(function(s) { return s.getName(); }).join(', '));
 }
 
 function debug_checkStructure() {

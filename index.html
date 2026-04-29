@@ -101,15 +101,16 @@
 // 定数・設定
 // ================================================================
 const VIEWS = {
-  DASHBOARD:  'dashboard',
-  INDIVIDUAL: 'individual',
-  GOALS:      'goals',
-  REPORT:     'report',
-  ALERTS:     'alerts',
-  RANKING:    'ranking',
-  SUMMARY:    'summary',
-  PLANS:      'plans',
-  CHAT:       'chat',
+  DASHBOARD:   'dashboard',
+  INDIVIDUAL:  'individual',
+  GOALS:       'goals',
+  REPORT:      'report',
+  ALERTS:      'alerts',
+  RANKING:     'ranking',
+  APPROPRIATE: 'appropriate',
+  SUMMARY:     'summary',
+  PLANS:       'plans',
+  CHAT:        'chat',
 };
 
 const NAV_ITEMS = [
@@ -118,10 +119,15 @@ const NAV_ITEMS = [
   { view: VIEWS.GOALS,      label: '目標設定',           icon: '🎯' },
   { view: VIEWS.REPORT,     label: '1on1レポート',       icon: '📋' },
   { view: VIEWS.ALERTS,     label: 'アラート',           icon: '⚠️'  },
-  { view: VIEWS.RANKING,    label: 'ランキング',         icon: '🏆' },
+  { view: VIEWS.RANKING,     label: 'ランキング',         icon: '🏆' },
+  { view: VIEWS.APPROPRIATE, label: 'Dr適正割合',         icon: '📐' },
   { view: VIEWS.SUMMARY,    label: '院全体サマリー',     icon: '🏥' },
   { view: VIEWS.PLANS,      label: '改善プラン追跡',     icon: '📈' },
 ];
+
+// 院長・副院長のシート名（実際のシート名に合わせる）
+const DR_DIRECTORS = ['院長', '副院長'];
+function isDirectorDr_(name) { return DR_DIRECTORS.indexOf(name) !== -1; }
 
 // ================================================================
 // 状態管理
@@ -135,6 +141,7 @@ const state = {
   latestCache:    { dr: null, dh: null },
   avgCache:       { dr: undefined, dh: undefined },  // undefined=未取得 null=取得失敗 array=取得済み
   goals:          { dr: null, dh: null },
+  approprCache:   null,  // [{name, isDirector, months:[{month,...}]}]
   plansGrouped:   null,
   summaryCache:   { dr: null, dh: null },  // 院全体サマリー用集計データ
   charts:         {},
@@ -306,7 +313,8 @@ function renderView() {
     [VIEWS.GOALS]:      renderGoals,
     [VIEWS.REPORT]:     renderReport,
     [VIEWS.ALERTS]:     renderAlerts,
-    [VIEWS.RANKING]:    renderRanking,
+    [VIEWS.RANKING]:     renderRanking,
+    [VIEWS.APPROPRIATE]: renderAppropriate,
     [VIEWS.SUMMARY]:    renderSummary,
     [VIEWS.PLANS]:      renderPlans,
   };
@@ -421,14 +429,23 @@ function renderDashboardTable(data) {
   const type   = state.staffType;
 
   // KPIサマリー
+  // 月が混在しないよう、最も多いスタッフが属する最新月に揃えて集計する
   const withData = data.filter(d => d.latest);
-  const totalSales = withData.reduce((s, d) => s + (d.latest.totalSales || 0), 0);
-  const avgSelfPayRate  = withData.length ? (withData.reduce((s, d) => s + (d.latest.selfPayRate || 0), 0) / withData.length).toFixed(1) : '-';
-  const avgDropoutRate  = withData.length ? (withData.reduce((s, d) => s + (d.latest.dropoutRate || 0), 0) / withData.length).toFixed(1) : '-';
+  const monthCount = {};
+  withData.forEach(function(d) { var m = d.latest.month || ''; monthCount[m] = (monthCount[m] || 0) + 1; });
+  const dominantMonth = Object.keys(monthCount).sort(function(a, b) { return (monthCount[b] - monthCount[a]) || (parseMonthNum_(b) - parseMonthNum_(a)); })[0] || '';
+  const kpiData = dominantMonth ? withData.filter(function(d) { return d.latest.month === dominantMonth; }) : withData;
+
+  const totalSales = kpiData.reduce((s, d) => s + (d.latest.totalSales || 0), 0);
+  const avgSelfPayRate  = kpiData.length ? (kpiData.reduce((s, d) => s + (d.latest.selfPayRate  || 0), 0) / kpiData.length).toFixed(1) : '-';
+  const avgSalesPerHour = kpiData.length ? Math.round(kpiData.reduce((s, d) => s + (d.latest.salesPerHour || 0), 0) / kpiData.length) : 0;
+  const avgDropoutRate  = kpiData.length ? (kpiData.reduce((s, d) => s + (d.latest.dropoutRate  || 0), 0) / kpiData.length).toFixed(1) : '-';
 
   let kpiHtml = '<div class="grid grid-cols-3 gap-4 mb-6">'
     + kpiCard('院全体売上', fmt(totalSales) + '円', '💰')
-    + kpiCard('平均自費率', avgSelfPayRate + '%', '📊')
+    + (type === 'dr'
+        ? kpiCard('平均自費率', avgSelfPayRate + '%', '📊')
+        : kpiCard('平均時間単価', fmt(avgSalesPerHour) + '円', '⏱️'))
     + kpiCard('平均中断率', avgDropoutRate + '%', '📉')
     + '</div>';
 
@@ -593,7 +610,6 @@ function renderIndividualContent(data, avgMonths) {
   } else {
     statsHtml = [
       statCard('合計売上',       fmt(latest.totalSales)   + '円', diffBadge(latest, prev, 'totalSales')       + goalBadge(latest.totalSales, goals.totalSales, false)),
-      statCard('自費売上',       fmt(latest.selfPaySales) + '円', diffBadge(latest, prev, 'selfPaySales')),
       statCard('1時間当たり売上',fmt(latest.salesPerHour) + '円', diffBadge(latest, prev, 'salesPerHour')     + goalBadge(latest.salesPerHour, goals.salesPerHour, false)),
       statCard('中断率',         pct(latest.dropoutRate),         diffBadge(latest, prev, 'dropoutRate', true) + goalBadge(latest.dropoutRate, goals.dropoutRate, true)),
       statCard('物販',           fmt(latest.merchandise)  + '円', diffBadge(latest, prev, 'merchandise')),
@@ -609,12 +625,6 @@ function renderIndividualContent(data, avgMonths) {
     const breakdown = ['補綴','矯正','インプラント','義歯','エンド','MTA','ダイレクト','自費再診','その他'];
     const bKeys     = ['prosthetics','orthodontics','implant','dentures','endo','mta','direct','selfPayRevisit','other'];
     const bValues   = bKeys.map(k => latest[k] || 0);
-    selfPayBreakdownHtml = '<div class="card p-4"><h3 class="text-sm font-semibold text-gray-700 mb-3">自費内訳（最新月）</h3>'
-      + '<canvas id="chart-breakdown" height="220"></canvas></div>';
-    setTimeout(function() { createDoughnutChart('chart-breakdown', breakdown, bValues); }, 0);
-  } else {
-    const breakdown = ['ホワイトニング','自費メンテ','自費SRP'];
-    const bValues   = [latest.whitening || 0, latest.selfPayMaintenance || 0, latest.selfPaySrp || 0];
     selfPayBreakdownHtml = '<div class="card p-4"><h3 class="text-sm font-semibold text-gray-700 mb-3">自費内訳（最新月）</h3>'
       + '<canvas id="chart-breakdown" height="220"></canvas></div>';
     setTimeout(function() { createDoughnutChart('chart-breakdown', breakdown, bValues); }, 0);
@@ -1099,7 +1109,176 @@ function renderRankingTable() {
 }
 
 // ================================================================
-// ⑦ 院全体サマリー
+// ⑦ Dr適正割合ダッシュボード
+// ================================================================
+function renderAppropriate() {
+  const mc = document.getElementById('main-content');
+
+  mc.innerHTML = '<h1 class="text-xl font-bold text-gray-800 mb-4">Dr 適正割合ダッシュボード</h1>'
+    + '<div id="approp-month-area" class="mb-4"></div>'
+    + '<div id="approp-body"><div class="text-gray-400">データ読み込み中...</div></div>';
+
+  if (state.approprCache) {
+    renderAppropriatePage_();
+    return;
+  }
+
+  google.script.run
+    .withSuccessHandler(function(json) {
+      state.approprCache = JSON.parse(json);
+      renderAppropriatePage_();
+    })
+    .withFailureHandler(function(e) {
+      document.getElementById('approp-body').innerHTML = '<div class="text-red-500">エラー: ' + e.message + '</div>';
+    })
+    .getAppropriateRatiosAllDr();
+}
+
+function renderAppropriatePage_() {
+  buildAppropriateMonthSelector_();
+  renderAppropriateContent_();
+}
+
+function buildAppropriateMonthSelector_() {
+  const el = document.getElementById('approp-month-area');
+  if (!el || !state.approprCache) return;
+
+  var monthSet = {};
+  state.approprCache.forEach(function(d) {
+    (d.months || []).forEach(function(m) { if (m.month) monthSet[m.month] = true; });
+  });
+  var months   = Object.keys(monthSet).sort(function(a, b) { return parseMonthNum_(b) - parseMonthNum_(a); });
+  var selected = state.selectedMonth['dr'] || '';
+
+  el.innerHTML = '<div class="flex items-center gap-3">'
+    + '<label class="text-sm text-gray-600 font-medium">表示月：</label>'
+    + '<select onchange="onAppropriateMonthChange(this.value)" class="border rounded-lg px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-blue-300">'
+    + '<option value="">最新月（各自の最終データ）</option>'
+    + months.map(function(m) {
+        return '<option value="' + m + '"' + (selected === m ? ' selected' : '') + '>' + m + '</option>';
+      }).join('')
+    + '</select>'
+    + (selected ? '<span class="text-xs bg-blue-100 text-blue-700 px-2 py-0.5 rounded-full font-medium">' + selected + '</span>' : '')
+    + '</div>';
+}
+
+function onAppropriateMonthChange(month) {
+  state.selectedMonth['dr'] = month || null;
+  buildAppropriateMonthSelector_();
+  renderAppropriateContent_();
+}
+
+function renderAppropriateContent_() {
+  if (!state.approprCache) return;
+  const pct1 = function(v) { return v !== null && v !== 0 && isFinite(v) ? (v * 100).toFixed(1) + '%' : '-'; };
+
+  const selectedMonth = state.selectedMonth['dr'];
+
+  // 各DrのselectedMonthまたは最新月を取得
+  var data = state.approprCache.map(function(d) {
+    var ms = d.months || [];
+    var m;
+    if (selectedMonth) {
+      m = ms.find(function(mo) { return mo.month === selectedMonth; }) || null;
+    } else {
+      m = ms.length ? ms[ms.length - 1] : null;
+    }
+    return { name: d.name, isDirector: d.isDirector, latest: m };
+  });
+
+  // ---- KPI（その他Dr平均）----
+  var kpiIns = 0, kpiNon = 0, kpiOrtho = 0, kpiN = 0;
+  data.forEach(function(d) {
+    if (!d.latest || d.isDirector) return;
+    kpiIns   += (d.latest.insRatio      || 0);
+    kpiNon   += (d.latest.nonOrthoRatio || 0);
+    kpiOrtho += (d.latest.orthoRatio    || 0);
+    kpiN++;
+  });
+  var kpiHtml = '<div class="grid grid-cols-3 gap-4 mb-6">'
+    + kpiCard('その他Dr平均 保険適正割合',         pct1(kpiN ? kpiIns   / kpiN : null), '🏥')
+    + kpiCard('その他Dr平均 矯正以外自費適正割合', pct1(kpiN ? kpiNon   / kpiN : null), '🦷')
+    + kpiCard('その他Dr平均 矯正自費適正割合',     pct1(kpiN ? kpiOrtho / kpiN : null), '📐')
+    + '</div>';
+
+  // ---- 統一テーブル（全Dr）----
+  var tableHead = '<tr class="text-left text-xs text-gray-500 border-b">'
+    + '<th class="pb-2 pr-4">名前</th>'
+    + '<th class="pb-2 pr-4 text-right">保険適正割合</th>'
+    + '<th class="pb-2 pr-4 text-right">自費適正割合</th>'
+    + '<th class="pb-2 pr-4 text-right">矯正以外自費適正割合</th>'
+    + '<th class="pb-2 pr-4 text-right">矯正自費適正割合</th>'
+    + '<th class="pb-2 text-right">対象月</th></tr>';
+
+  var tableRows = data.map(function(d) {
+    if (!d.latest) {
+      return '<tr><td class="py-2 pr-4 text-gray-400">' + d.name + '</td>'
+        + '<td colspan="5" class="py-2 text-gray-300 text-sm">データなし</td></tr>';
+    }
+    var l        = d.latest;
+    var roleBadge = d.isDirector
+      ? '<span class="text-xs bg-blue-100 text-blue-600 rounded px-1 ml-1">' + (d.name === '副院長' ? '副院長' : '院長') + '</span>'
+      : '';
+    var insCell      = pct1(l.insRatio);
+    var spCell       = d.isDirector ? pct1(l.spRatio)       : '<span class="text-gray-300">-</span>';
+    var nonOrthoCell = d.isDirector ? '<span class="text-gray-300">-</span>' : pct1(l.nonOrthoRatio);
+    var orthoCell    = d.isDirector ? '<span class="text-gray-300">-</span>' : pct1(l.orthoRatio);
+    return '<tr class="border-b hover:bg-gray-50 cursor-pointer" onclick="navigate(\'' + VIEWS.INDIVIDUAL + '\',{selectedStaff:\'' + d.name + '\',staffType:\'dr\'})">'
+      + '<td class="py-2 pr-4 font-medium text-blue-700">' + d.name + roleBadge + '</td>'
+      + '<td class="py-2 pr-4 text-right font-medium">' + insCell      + '</td>'
+      + '<td class="py-2 pr-4 text-right font-medium">' + spCell       + '</td>'
+      + '<td class="py-2 pr-4 text-right font-medium">' + nonOrthoCell + '</td>'
+      + '<td class="py-2 pr-4 text-right font-medium">' + orthoCell    + '</td>'
+      + '<td class="py-2 text-right text-sm text-gray-400">' + l.month + '</td>'
+      + '</tr>';
+  }).join('');
+
+  // ---- 積み上げ棒チャート（その他Drのみ）----
+  var chartData    = data.filter(function(d) { return d.latest && !d.isDirector; });
+  var chartLabels  = chartData.map(function(d) { return d.name; });
+  var orthoValues  = chartData.map(function(d) { return d.latest.orthoRatio    ? d.latest.orthoRatio    * 100 : 0; });
+  var nonOrthoVals = chartData.map(function(d) { return d.latest.nonOrthoRatio ? d.latest.nonOrthoRatio * 100 : 0; });
+
+  document.getElementById('approp-body').innerHTML =
+    kpiHtml
+    + '<div class="card p-4 overflow-x-auto mb-4">'
+    + '<table class="w-full text-sm"><thead>' + tableHead + '</thead><tbody>' + tableRows + '</tbody></table>'
+    + '</div>'
+    + '<div class="card p-4 mb-4">'
+    + '<h3 class="text-sm font-semibold text-gray-700 mb-3">自費内訳比較（矯正 vs 矯正以外）</h3>'
+    + '<canvas id="chart-approp-ortho" height="160"></canvas>'
+    + '</div>'
+    + '<div class="text-xs text-gray-400">'
+    + '※ 院長・副院長: V列(保険適正割合)・W列(自費適正割合) 3〜26行　／　その他Dr: AA列(保険)・AB列(矯正以外)・AC列(矯正) 36〜59行'
+    + '</div>';
+
+  setTimeout(function() {
+    destroyChart('chart-approp-ortho');
+    var ctx = document.getElementById('chart-approp-ortho');
+    if (!ctx) return;
+    state.charts['chart-approp-ortho'] = new Chart(ctx, {
+      type: 'bar',
+      data: {
+        labels: chartLabels,
+        datasets: [
+          { label: '矯正以外自費適正割合 (%)', data: nonOrthoVals, backgroundColor: '#3b82f6', stack: 'sp' },
+          { label: '矯正自費適正割合 (%)',     data: orthoValues,  backgroundColor: '#f59e0b', stack: 'sp' }
+        ]
+      },
+      options: {
+        responsive: true,
+        plugins: { legend: { position: 'top' } },
+        scales: {
+          x: { stacked: true },
+          y: { stacked: true, title: { display: true, text: '%' }, max: 100 }
+        }
+      }
+    });
+  }, 0);
+}
+
+// ================================================================
+// ⑧ 院全体サマリー
 // ================================================================
 function renderSummary() {
   const mc  = document.getElementById('main-content');
@@ -1133,25 +1312,55 @@ function setSummaryViewType(type) {
   renderSummary();
 }
 
+// allDataCache（getAllStaffAllMonths の結果）から月別集計を計算する
+// ダッシュボードと同じデータソースを使うことで数値を一致させる
+function computeSummaryFromAllMonths_(allData, type) {
+  var monthMap = {};
+  allData.forEach(function(staff) {
+    (staff.months || []).forEach(function(m) {
+      if (!monthMap[m.month]) monthMap[m.month] = { totalSales: 0, secondSum: 0, dropoutSum: 0, count: 0 };
+      var e = monthMap[m.month];
+      e.totalSales  += (m.totalSales || 0);
+      e.secondSum   += type === 'dr' ? (m.selfPayRate || 0) : (m.salesPerHour || 0);
+      e.dropoutSum  += (m.dropoutRate || 0);
+      e.count       += 1;
+    });
+  });
+  return Object.keys(monthMap).map(function(month) {
+    var e = monthMap[month];
+    return {
+      month:           month,
+      totalSalesSum:   Math.round(e.totalSales),
+      avgSecondMetric: e.count ? Math.round(e.secondSum  / e.count * 100) / 100 : 0,
+      avgDropoutRate:  e.count ? Math.round(e.dropoutSum / e.count * 100) / 100 : 0
+    };
+  }).sort(function(a, b) { return parseMonthNum_(a.month) - parseMonthNum_(b.month); });
+}
+
 function loadAllStaffDataForSummary(type) {
-  if (state.summaryCache[type]) {
-    renderSummaryContent(state.summaryCache[type], type);
+  // allDataCache があればそこから計算（ダッシュボードと同じデータ）
+  if (state.allDataCache[type]) {
+    var computed = computeSummaryFromAllMonths_(state.allDataCache[type], type);
+    state.summaryCache[type] = computed;
+    renderSummaryContent(computed, type);
     return;
   }
   google.script.run
     .withSuccessHandler(function(json) {
-      state.summaryCache[type] = JSON.parse(json);
-      renderSummaryContent(state.summaryCache[type], type);
+      state.allDataCache[type] = JSON.parse(json);
+      var computed = computeSummaryFromAllMonths_(state.allDataCache[type], type);
+      state.summaryCache[type] = computed;
+      renderSummaryContent(computed, type);
     })
     .withFailureHandler(function(e) {
       document.getElementById('summary-body').innerHTML = '<div class="text-red-500">エラー: ' + e.message + '</div>';
     })
-    .getSummaryData(type);
+    .getAllStaffAllMonths(type);
 }
 
 function loadCombinedSummary_() {
-  const hasDr = !!state.summaryCache.dr;
-  const hasDh = !!state.summaryCache.dh;
+  var hasDr = !!state.summaryCache.dr;
+  var hasDh = !!state.summaryCache.dh;
 
   if (hasDr && hasDh) { renderCombinedSummary_(); return; }
 
@@ -1161,16 +1370,24 @@ function loadCombinedSummary_() {
     document.getElementById('summary-body').innerHTML = '<div class="text-red-500">エラー: ' + e.message + '</div>';
   }
 
-  if (!hasDr) {
+  function loadType(t) {
+    if (state.allDataCache[t]) {
+      state.summaryCache[t] = computeSummaryFromAllMonths_(state.allDataCache[t], t);
+      onDone();
+      return;
+    }
     google.script.run
-      .withSuccessHandler(function(json) { state.summaryCache.dr = JSON.parse(json); onDone(); })
-      .withFailureHandler(onErr).getSummaryData('dr');
+      .withSuccessHandler(function(json) {
+        state.allDataCache[t] = JSON.parse(json);
+        state.summaryCache[t] = computeSummaryFromAllMonths_(state.allDataCache[t], t);
+        onDone();
+      })
+      .withFailureHandler(onErr)
+      .getAllStaffAllMonths(t);
   }
-  if (!hasDh) {
-    google.script.run
-      .withSuccessHandler(function(json) { state.summaryCache.dh = JSON.parse(json); onDone(); })
-      .withFailureHandler(onErr).getSummaryData('dh');
-  }
+
+  if (!hasDr) loadType('dr');
+  if (!hasDh) loadType('dh');
 }
 
 function renderCombinedSummary_() {
@@ -1178,9 +1395,38 @@ function renderCombinedSummary_() {
   const display = merged.slice(-12);
   const labels  = display.map(function(m) { return m.month; });
 
+  // KPI: Dr・DH 両方にデータがある最新月を merged から探す
+  // （Dr と DH の最新月がズレている場合でも正しい値を表示できる）
+  var kpiBase = null;
+  for (var ki = merged.length - 1; ki >= 0; ki--) {
+    if ((merged[ki].drSales || 0) > 0 && (merged[ki].dhSales || 0) > 0) {
+      kpiBase = merged[ki];
+      break;
+    }
+  }
+  if (!kpiBase) kpiBase = display[display.length - 1] || {};
+
+  const totalSales = (kpiBase.drSales || 0) + (kpiBase.dhSales || 0);
+  const drSales    =  kpiBase.drSales  || 0;
+  const dhSales    =  kpiBase.dhSales  || 0;
+  const drDropout  =  kpiBase.drDropout || 0;
+  const dhDropout  =  kpiBase.dhDropout || 0;
+  const avgDropout = ((drDropout + dhDropout) / 2).toFixed(1);
+  const kpiMonth   =  kpiBase.month ? '（' + kpiBase.month + '）' : '';
+
+  const kpiHtml =
+    '<div class="grid grid-cols-2 gap-3 mb-4 sm:grid-cols-4">'
+    + kpiCard('合計売上' + kpiMonth, fmt(totalSales) + '円', '💰')
+    + kpiCard('うち Dr 売上', fmt(drSales) + '円', '🦷')
+    + kpiCard('うち DH 売上', fmt(dhSales) + '円', '🩺')
+    + kpiCard('平均中断率（Dr+DH）', avgDropout + '%', '📉')
+    + '</div>';
+
   document.getElementById('summary-body').innerHTML =
-    '<div class="grid grid-cols-1 gap-4">'
+    kpiHtml
+    + '<div class="grid grid-cols-1 gap-4">'
     + '<div class="card p-4"><h3 class="text-sm font-semibold text-gray-700 mb-3">院全体 合計売上（Dr+DH 積み上げ）</h3><canvas id="chart-combined-sales" height="180"></canvas></div>'
+    + '<div class="card p-4"><h3 class="text-sm font-semibold text-gray-700 mb-3">院全体 合計売上トレンド（Dr+DH 合算）</h3><canvas id="chart-combined-total" height="160"></canvas></div>'
     + '<div class="grid grid-cols-3 gap-4">'
     + '<div class="card p-4"><h3 class="text-sm font-semibold text-gray-700 mb-3">Dr 平均自費率（月次）</h3><canvas id="chart-combined-dr-second" height="200"></canvas></div>'
     + '<div class="card p-4"><h3 class="text-sm font-semibold text-gray-700 mb-3">DH 平均時間単価（月次）</h3><canvas id="chart-combined-dh-second" height="200"></canvas></div>'
@@ -1208,6 +1454,10 @@ function renderCombinedSummary_() {
         }
       });
     }
+    // 合算合計売上 折れ線グラフ
+    createLineChart('chart-combined-total', labels,
+      [{ label: 'Dr+DH 合計売上(円)', data: display.map(function(m) { return (m.drSales || 0) + (m.dhSales || 0); }), borderColor: '#7c3aed', backgroundColor: 'rgba(124,58,237,0.1)', fill: true, tension: 0.3 }], '円'
+    );
     createLineChart('chart-combined-dr-second', labels,
       [{ label: 'Dr平均自費率(%)', data: display.map(function(m) { return m.drAvgSecond; }), borderColor: '#3b82f6', tension: 0.3 }], '%'
     );

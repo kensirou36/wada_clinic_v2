@@ -3,7 +3,7 @@
 // ============================================================
 
 // スプレッドシートID
-const DR_SPREADSHEET_ID = '1BBghA9uYm1DLKiyTa133Z46ImeAmv9K-76X4Dh6uoRQ';
+const DR_SPREADSHEET_ID = '1ymGBAlLLfDidjnxESwlr7i8BiAvuu_I_X5UYNOFHei8';
 const DH_SPREADSHEET_ID = '1NxIriPzCPiSvX3GH0jhSZanOkihXwc_smaa0rhLTBEY';
 
 // ヘッダー行数は自動検出に変更（DataService.gs の isMonthValue_ で判定）
@@ -14,7 +14,7 @@ const DR_EXCLUDED_SHEETS = [
   '中断', '労働時間', '売上一覧', '自費内訳', '介護'
 ];
 const DH_EXCLUDED_SHEETS = [
-  '中断率', 'メンテ', '労働時間', '売上', '自費内訳', '物販', '介護'
+  '中断率', 'メンテ', '労働時間', '売上', '自費内訳', '物販', '介護', '自費成約'
 ];
 
 // ============================================================
